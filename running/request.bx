@@ -1,0 +1,173 @@
+/*
+  request: reads one request from a connection (RFC 9112).
+*/
+
+import http
+import rules.got.{Got}
+
+// How long the headers may be.
+let MOST_HEAD = 64 * 1024
+
+type Read {
+  got: Got
+
+  // What the connection sent after this request.
+  left: Bytes
+
+  // Whether the connection stays open for the next one, and whether the
+  // program waits for a "100 Continue" before it sends the body.
+  stays: Bool = true
+  waits: Bool = false
+
+  // The status to refuse it with, and why.
+  refused: Int = 0
+  why: String = ""
+}
+
+private fn refuse(code: Int, why: String) -> Read {
+  Read(Got("", ""), "".to_bytes(), refused: code, why: why)
+}
+
+private fn more_of(more: fn() -> Bytes?!) -> Bytes! {
+  let piece = more()
+  match piece {
+    some(bytes) -> bytes
+    none -> Unavailable("the connection closed")
+  }
+}
+
+fn read_head(more: fn() -> Bytes?!, buffer: Bytes, scheme: String) -> Read! {
+  var all = buffer
+  let blank = "\r\n\r\n".to_bytes()
+  while true {
+    match all.find(blank) {
+      some(end) -> {
+        return match all.slice(0, end).to_string() {
+          some(head) -> read_lines(head, all.slice(end + 4, all.len()), scheme)
+          none -> refuse(400, "the headers aren't UTF-8")
+        }
+      }
+      none -> {}
+    }
+    if all.len() > MOST_HEAD {
+      return refuse(431, "the headers are longer than {MOST_HEAD} bytes")
+    }
+    all = all + more_of(more)
+  }
+}
+
+private fn read_lines(head: String, left: Bytes, scheme: String) -> Read {
+  let lines = head.split("\r\n")
+  let first = lines[0].split(" ")
+  if first.len() != 3 or first[0] == "" or first[1] == "" or not first[2].starts_with("HTTP/1.") {
+    return refuse(400, "this isn't the first line of a request: {lines[0]}")
+  }
+  var headers: List[http.Header] = []
+  for i in 1..lines.len() {
+    let colon = lines[i].find(":") ?? 0
+    if colon == 0 {
+      return refuse(400, "this isn't a header: {lines[i]}")
+    }
+    headers.push(http.Header(lines[i].slice(0, colon), lines[i].slice(colon + 1, lines[i].len()).trim()))
+  }
+
+  var got = Got(first[0], first[1], headers)
+  if not first[1].contains("://") {
+    got.address = "{scheme}://{got.header("Host") ?? "localhost"}{first[1]}"
+  }
+  let said = (got.header("Connection") ?? "").lower()
+  Read(
+    got,
+    left,
+    stays: first[2] == "HTTP/1.0" ? said == "keep-alive" : said != "close",
+    waits: (got.header("Expect") ?? "").lower() == "100-continue",
+  )
+}
+
+// The body, as Content-Length or its chunks say.
+fn read_rest(more: fn() -> Bytes?!, read: Read, most: Int) -> Read! {
+  if (read.got.header("Transfer-Encoding") ?? "").lower() == "chunked" {
+    return read_chunks(more, read, most)
+  }
+  let length = match read.got.header("Content-Length") {
+    some(text) -> text.to_int() ?? -1
+    none -> 0
+  }
+  if length < 0 {
+    return refuse(400, "the Content-Length isn't a number")
+  }
+  if length > most {
+    return refuse(413, "the body has {length} bytes, more than {most}")
+  }
+  let all = at_least(more, read.left, length)
+  with_body(read, all.slice(0, length), all.slice(length, all.len()))
+}
+
+private fn with_body(read: Read, body: Bytes, left: Bytes) -> Read {
+  var out = read
+  out.got.data = body
+  out.got.body = body.to_string() ?? ""
+  out.left = left
+  out
+}
+
+// `have` and what comes, until there are `n` bytes.
+private fn at_least(more: fn() -> Bytes?!, have: Bytes, n: Int) -> Bytes! {
+  if have.len() >= n {
+    return have
+  }
+  var all: List[Byte] = []
+  all.append(have)
+  while all.len() < n {
+    all.append(more_of(more))
+  }
+  all.to_bytes()
+}
+
+private fn read_chunks(more: fn() -> Bytes?!, read: Read, most: Int) -> Read! {
+  var body: List[Byte] = []
+  var left = read.left
+  let line = "\r\n".to_bytes()
+  while true {
+    var end = left.find(line) ?? -1
+    while end < 0 {
+      if left.len() > 1024 {
+        return refuse(400, "a chunk of the body has no size")
+      }
+      left = left + more_of(more)
+      end = left.find(line) ?? -1
+    }
+    let size = hex(left.slice(0, end))
+    if size < 0 {
+      return refuse(400, "a chunk of the body has no size")
+    }
+    if body.len() + size > most {
+      return refuse(413, "the body has more than {most} bytes")
+    }
+    left = at_least(more, left.slice(end + 2, left.len()), size + 2)
+    if size == 0 {
+      // Trailers, which nobody sends, are read as part of the next request.
+      return with_body(read, body.to_bytes(), left.slice(2, left.len()))
+    }
+    body.append(left.slice(0, size))
+    left = left.slice(size + 2, left.len())
+  }
+}
+
+// "1a" or "1a;name=value", at most 7 digits: -1 for anything else.
+private fn hex(line: Bytes) -> Int {
+  var n = 0
+  for i in 0..line.len() {
+    let c = line.byte(i)
+    if c == 59 and i > 0 {
+      return n
+    }
+    let low = c | 32
+    let digit = c >= 48 and c <= 57 ? c - 48 : (low >= 97 and low <= 102 ? low - 87 : -1)
+    if digit < 0 or i > 6 {
+      return -1
+    }
+    n = n * 16 + digit
+  }
+  line.len() == 0 ? -1 : n
+}

@@ -1,0 +1,428 @@
+/*
+  rule: which requests, how many of them, and what they get.
+
+    httpmock.post("api.example.com/orders")
+      .json(["poutine"])
+      .answer(http.json(1042).status(201))
+      .times(1)
+
+  Each function gives a copy of the rule with one thing more.
+*/
+
+import base64
+import http
+import jsonvalue
+import rules.address.{Address, read}
+import rules.compare.{json_difference, quoted}
+import rules.got.{Got}
+import rules.reply.{Break, Reply}
+import url
+
+// What a value should be.
+enum Want {
+  Is(text: String)
+  Like(pattern: String)
+  There
+  Missing
+}
+
+enum Condition {
+  Query(name: String, want: Want)
+  Header(name: String, want: Want)
+  Form(name: String, want: Want)
+  Body(want: Want)
+  Data(data: Bytes)
+  JsonIs(value: jsonvalue.Value)
+  JsonHas(value: jsonvalue.Value)
+  OnlyQuery
+  Test(accepts: fn(Got) -> Bool)
+}
+
+type Rule {
+  method: String
+  address: Address
+  private called: String = ""
+  private conditions: List[Condition] = []
+  private replies: List[Reply] = []
+
+  // Whether the only reply came from `after` and the like, and still waits for
+  // its `answer`.
+  private unsaid: Bool = false
+
+  // How many requests it expects, and how many it takes: -1 is no limit.
+  private least: Int = 0
+  private most: Int = -1
+
+  // ---- which requests
+
+  // The address has `?name=value`.
+  fn query(self, name: String, value: String) -> Rule {
+    self.with(Query(name, Is(value)))
+  }
+
+  // The same with a pattern, where * is any text.
+  fn query_like(self, name: String, pattern: String) -> Rule {
+    self.with(Query(name, Like(pattern)))
+  }
+
+  fn has_query(self, name: String) -> Rule {
+    self.with(Query(name, There))
+  }
+
+  fn without_query(self, name: String) -> Rule {
+    self.with(Query(name, Missing))
+  }
+
+  // Nothing in the query but what the rule names.
+  fn only_query(self) -> Rule {
+    self.with(OnlyQuery)
+  }
+
+  fn header(self, name: String, value: String) -> Rule {
+    self.with(Header(name, Is(value)))
+  }
+
+  fn header_like(self, name: String, pattern: String) -> Rule {
+    self.with(Header(name, Like(pattern)))
+  }
+
+  fn has_header(self, name: String) -> Rule {
+    self.with(Header(name, There))
+  }
+
+  fn without_header(self, name: String) -> Rule {
+    self.with(Header(name, Missing))
+  }
+
+  // As `with_token` of http sends it.
+  fn token(self, token: String) -> Rule {
+    self.header("Authorization", "Bearer {token}")
+  }
+
+  // As `with_basic_auth` of http sends it.
+  fn basic_auth(self, user: String, password: String) -> Rule {
+    self.header("Authorization", "Basic {base64.encode("{user}:{password}".to_bytes())}")
+  }
+
+  // Exactly this body.
+  fn body(self, text: String) -> Rule {
+    self.with(Body(Is(text)))
+  }
+
+  fn body_like(self, pattern: String) -> Rule {
+    self.with(Body(Like(pattern)))
+  }
+
+  fn body_bytes(self, data: Bytes) -> Rule {
+    self.with(Data(data))
+  }
+
+  // A field of a form.
+  fn form(self, name: String, value: String) -> Rule {
+    self.with(Form(name, Is(value)))
+  }
+
+  // The body is this value as JSON, whatever the order of its fields.
+  fn json(self, value: Json) -> Rule {
+    self.with(JsonIs(jsonvalue.from(value)))
+  }
+
+  // The same, but objects may have more fields than these.
+  fn json_has(self, value: Json) -> Rule {
+    self.with(JsonHas(jsonvalue.from(value)))
+  }
+
+  // Your own function says.
+  fn test(self, accepts: fn(Got) -> Bool) -> Rule {
+    self.with(Test(accepts))
+  }
+
+  // ---- what they get
+
+  // Without any of these, an empty 200.
+  fn answer(self, response: http.Response) -> Rule {
+    self.reply(Reply(response))
+  }
+
+  // What the next request gets. The last one stays.
+  fn then(self, response: http.Response) -> Rule {
+    var out = self
+    out.unsaid = false
+    out.reply(Reply(response))
+  }
+
+  // An answer made from the request.
+  fn answer_with(self, make: fn(Got) -> http.Response) -> Rule {
+    self.reply(Reply(http.text(""), make: make))
+  }
+
+  // Sends the request to the real server, and gives its answer.
+  fn real(self) -> Rule {
+    self.reply(Reply(http.text(""), real: true))
+  }
+
+  // The answer before this comes so much later.
+  fn after(self, ms: Int) -> Rule {
+    var last = self.last()
+    last.wait_ms = ms
+    self.change(last)
+  }
+
+  // The answer before this breaks on its way. Only with `httpmock.serve`.
+  fn breaks(self, how: Break) -> Rule {
+    var last = self.last()
+    last.breaks = how
+    self.change(last)
+  }
+
+  // The body of the answer before this comes in pieces of so many bytes, one
+  // every so many milliseconds. Only with `httpmock.serve`.
+  fn slowly(self, bytes: Int, every_ms: Int) -> Rule {
+    if bytes < 1 {
+      panic("httpmock: slowly({bytes}, {every_ms}): a piece has at least 1 byte")
+    }
+    var last = self.last()
+    last.piece = bytes
+    last.every_ms = every_ms
+    self.change(last)
+  }
+
+  // ---- how many
+
+  // Exactly so many. Those after them are for the next rule that fits.
+  fn times(self, n: Int) -> Rule {
+    var out = self
+    out.least = n
+    out.most = n
+    out
+  }
+
+  fn at_least(self, n: Int) -> Rule {
+    var out = self
+    out.least = n
+    out
+  }
+
+  fn at_most(self, n: Int) -> Rule {
+    var out = self
+    out.most = n
+    out
+  }
+
+  // What messages call it, instead of its method and address.
+  fn named(self, name: String) -> Rule {
+    var out = self
+    out.called = name
+    out
+  }
+
+  // ---- for the rest of the package
+
+  fn name(self) -> String {
+    self.called == "" ? "{self.method == "*" ? "any" : self.method} {self.address.text}" : self.called
+  }
+
+  // Whether a real server is needed for it.
+  fn needs_server(self) -> Bool {
+    for reply in self.replies {
+      if not reply.is_whole() {
+        return true
+      }
+    }
+    false
+  }
+
+  fn asks_real(self) -> Bool {
+    for reply in self.replies {
+      if reply.real {
+        return true
+      }
+    }
+    false
+  }
+
+  // Whether it takes one more after `n`.
+  fn takes(self, n: Int) -> Bool {
+    self.most < 0 or n < self.most
+  }
+
+  // The reply to request number `n`, from 0.
+  fn reply_to(self, n: Int) -> Reply {
+    if self.replies.len() == 0 {
+      return Reply(http.text(""))
+    }
+    self.replies[n < self.replies.len() ? n : self.replies.len() - 1]
+  }
+
+  // What is wrong with being asked `n` times, or "".
+  fn wrong_count(self, n: Int) -> String {
+    // More than `most` never happens: the rule doesn't take them.
+    if n >= self.least {
+      return ""
+    }
+    "{self.name()} was called {times_text(n)}, expected {self.least == self.most ? "" : "at least "}{self.least}"
+  }
+
+  // What the {names} of the address are, or none: another method or address.
+  fn place(self, got: Got) -> Map[String, String]? {
+    if self.method != "*" and self.method != got.method {
+      return none
+    }
+    self.address.params(got)
+  }
+
+  // What isn't as this rule wants, for a request to its address.
+  fn differences(self, got: Got) -> List[String] {
+    var out: List[String] = []
+    for condition in self.conditions {
+      let said = match condition {
+        Query(name, want) -> differs("query {name}", want, got.query(name).text())
+        Header(name, want) -> differs("header {name}", want, got.header(name))
+        Form(name, want) -> differs("form {name}", want, got.form(name).text())
+        Body(want) -> differs("body", want, got.body)
+        Data(data) -> got.data == data ? "" : "body: expected {data.len()} bytes, got {got.data.len() == data.len() ? "others" : "{got.data.len()}"}"
+        JsonIs(value) -> json_differs(value, got, false)
+        JsonHas(value) -> json_differs(value, got, true)
+        OnlyQuery -> self.other_query(got)
+        Test(accepts) -> accepts(got) ? "" : "the rule's own test says no"
+      }
+      if said != "" {
+        out.push(said)
+      }
+    }
+    out
+  }
+
+  // ---- inside
+
+  private fn with(self, condition: Condition) -> Rule {
+    var out = self
+    out.conditions.push(condition)
+    out
+  }
+
+  private fn reply(self, reply: Reply) -> Rule {
+    var out = self
+    if not self.unsaid {
+      out.replies.push(reply)
+      return out
+    }
+    // `.after(20).answer(x)` is the same as `.answer(x).after(20)`.
+    var whole = self.replies[0]
+    whole.response = reply.response
+    whole.make = reply.make
+    whole.real = reply.real
+    out.replies = [whole]
+    out.unsaid = false
+    out
+  }
+
+  private fn last(self) -> Reply {
+    self.replies.last() ?? Reply(http.text(""))
+  }
+
+  private fn change(self, reply: Reply) -> Rule {
+    var out = self
+    if self.replies.len() == 0 {
+      out.unsaid = true
+    } else {
+      let _ = out.replies.pop()
+    }
+    out.replies.push(reply)
+    out
+  }
+
+  private fn other_query(self, got: Got) -> String {
+    for name in url.names_in(got.query_string()) {
+      var known = false
+      for condition in self.conditions {
+        match condition {
+          Query(own, _) -> {
+            known = known or own == name
+          }
+          _ -> {}
+        }
+      }
+      if not known {
+        return "query {name}: not expected"
+      }
+    }
+    ""
+  }
+}
+
+fn times_text(n: Int) -> String {
+  n == 1 ? "once" : "{n} times"
+}
+
+private fn differs(what: String, want: Want, got: String?) -> String {
+  let came = match got {
+    some(text) -> "got {quoted(text)}"
+    none -> "and it isn't there"
+  }
+  let there = match got {
+    some(_) -> true
+    none -> false
+  }
+  let text = got ?? ""
+  match want {
+    Is(value) -> there and text == value ? "" : "{what}: expected {quoted(value)}, {came}"
+    Like(pattern) -> there and http.matches(pattern, text) ? "" : "{what}: expected {quoted(pattern)}, {came}"
+    There -> there ? "" : "{what}: it isn't there"
+    Missing -> there ? "{what}: expected none, {came}" : ""
+  }
+}
+
+private fn json_differs(want: jsonvalue.Value, got: Got, part: Bool) -> String {
+  match jsonvalue.parse(got.body) {
+    ok(value) -> {
+      let said = json_difference(want, value, part, "")
+      said == "" ? "" : "json {said}"
+    }
+    err(_) -> "body: expected JSON, got {quoted(got.body)}"
+  }
+}
+
+// ================================================================ starting one
+
+// A rule for this method at this address: "/orders", "api.example.com/orders/*",
+// 'https://api.example.com/orders/{id}?lang=fr'.
+fn on(method: String, address: String) -> Rule {
+  let ask = address.find("?") ?? address.len()
+  var rule = Rule(method.upper(), read(address.slice(0, ask)))
+  rule.address.text = address
+  if ask < address.len() {
+    for pair in url.pairs_in(address.slice(ask + 1, address.len())) {
+      rule = rule.query(pair.name, pair.value)
+    }
+  }
+  rule
+}
+
+fn any(address: String) -> Rule {
+  on("*", address)
+}
+
+fn get(address: String) -> Rule {
+  on("GET", address)
+}
+
+fn head(address: String) -> Rule {
+  on("HEAD", address)
+}
+
+fn post(address: String) -> Rule {
+  on("POST", address)
+}
+
+fn put(address: String) -> Rule {
+  on("PUT", address)
+}
+
+fn patch(address: String) -> Rule {
+  on("PATCH", address)
+}
+
+fn delete(address: String) -> Rule {
+  on("DELETE", address)
+}

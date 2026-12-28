@@ -1,0 +1,252 @@
+/*
+  server: a real server on this computer, for what can only go wrong on a real
+  connection: it closes too early, never answers, or sends something that isn't
+  HTTP.
+*/
+
+import http
+import net
+import process
+import rules.got.{Got}
+import rules.reply.{Reply}
+import running.book.{Note, Plan}
+import running.request.{Read, read_head, read_rest}
+import time
+import tls
+
+type Serving {
+  // 0: any free one.
+  port: Int = 0
+
+  // The files of a certificate and its key: then it's https.
+  cert: String = ""
+  key: String = ""
+
+  // A request with a larger body gets a 413.
+  most_bytes: Int = 64 * 1024 * 1024
+}
+
+// How long a connection may stay without a request.
+let IDLE = 60_000
+
+// One connection, with or without TLS.
+enum Wire {
+  Open(conn: net.Conn)
+  Sealed(conn: tls.Conn)
+
+  fn read(self, ms: Int) -> Bytes?! {
+    match self {
+      Open(conn) -> conn.read_bytes_within(ms)
+      Sealed(conn) -> conn.read_bytes_within(ms)
+    }
+  }
+
+  fn write(self, data: Bytes) -> Bool {
+    match self {
+      Open(conn) -> conn.write_bytes_within(data, IDLE) ?? false
+      Sealed(conn) -> conn.write_bytes_within(data, IDLE) ?? false
+    }
+  }
+
+  fn close(self) {
+    match self {
+      Open(conn) -> conn.close()
+      Sealed(conn) -> conn.close()
+    }
+  }
+}
+
+type Running {
+  port: Int
+  accepting: Process
+  plain: net.Listener?
+  sealed: tls.Listener?
+
+  // Returns when nobody listens any more.
+  fn stop(self) {
+    match self.plain {
+      some(listener) -> listener.close_listener()
+      none -> {}
+    }
+    match self.sealed {
+      some(listener) -> listener.close_listener()
+      none -> {}
+    }
+    process.wait(self.accepting)
+  }
+}
+
+fn start(serving: Serving, inbox: Channel[Note]) -> Running! {
+  if serving.cert == "" {
+    let listener = net.listen_on("127.0.0.1", serving.port)
+    return Running(listener.port, spawn accept(listener, serving, inbox), listener, none)
+  }
+  let listener = tls.listen_on("127.0.0.1", serving.port, serving.cert, serving.key)
+  Running(listener.tcp.port, spawn accept_sealed(listener, serving, inbox), none, listener)
+}
+
+private fn accept(listener: net.Listener, serving: Serving, inbox: Channel[Note]) {
+  while true {
+    match listener.accept() {
+      some(conn) -> {
+        together(spawn serve(Open(conn), serving, inbox))
+      }
+      none -> ended()
+    }
+  }
+}
+
+private fn accept_sealed(listener: tls.Listener, serving: Serving, inbox: Channel[Note]) {
+  while true {
+    match listener.accept() {
+      some(conn) -> {
+        together(spawn serve(Sealed(conn), serving, inbox))
+      }
+      none -> ended()
+    }
+  }
+}
+
+// The connections end with the process that accepts them.
+private fn together(work: Process) {
+  let _ = spawn process.follow(process.current(), work)
+}
+
+// The listener is closed: the test is over.
+private fn ended() {
+  process.stop_with(process.current(), "the mock ended")
+}
+
+// ================================================================ a connection
+
+private fn serve(wire: Wire, serving: Serving, inbox: Channel[Note]) {
+  var buffer = "".to_bytes()
+  while true {
+    let read = next_request(wire, buffer, serving) catch _e {
+      break
+    }
+    if read.refused > 0 {
+      let _ = wire.write(whole(http.text("httpmock: {read.why}").status(read.refused), "GET", false))
+      break
+    }
+    buffer = read.left
+    if not answer(wire, read.got, inbox) or not read.stays {
+      break
+    }
+  }
+  wire.close()
+}
+
+// The next request, or a failure: the connection closed, or said nothing.
+private fn next_request(wire: Wire, buffer: Bytes, serving: Serving) -> Read! {
+  let scheme = match wire {
+    Open(_) -> "http"
+    Sealed(_) -> "https"
+  }
+  let more = fn() => wire.read(IDLE)
+  let read = read_head(more, buffer, scheme)
+  if read.refused > 0 {
+    return read
+  }
+  if read.waits {
+    let _ = wire.write("HTTP/1.1 100 Continue\r\n\r\n".to_bytes())
+  }
+  read_rest(more, read, serving.most_bytes)
+}
+
+// Answers it. false when the connection must close.
+private fn answer(wire: Wire, got: Got, inbox: Channel[Note]) -> Bool {
+  let back: Channel[Plan] = channel()
+  inbox.send(book.Ask(got, back))
+  let plan = back.receive() ?? Plan(got)
+  match plan.reply {
+    some(reply) -> {
+      let made: Channel[http.Response] = channel()
+      let work = spawn make(reply, plan.got, made)
+      match process.wait(work) {
+        Crashed(why) -> {
+          inbox.send(book.Complain("{got.line()}: the rule's function stopped: {why}"))
+          let _ = wire.write(whole(http.text("httpmock: the rule's function stopped").status(500), got.method, false))
+          false
+        }
+        _ -> send(wire, reply, made.receive() ?? reply.response, got.method)
+      }
+    }
+    none -> wire.write(whole(http.text("httpmock: {plan.why}\n").status(501), got.method, true))
+  }
+}
+
+private fn make(reply: Reply, got: Got, made: Channel[http.Response]) {
+  if reply.wait_ms > 0 {
+    time.sleep(reply.wait_ms)
+  }
+  made.send(reply.to(got))
+}
+
+private fn whole(res: http.Response, method: String, stays: Bool) -> Bytes {
+  res.encode_for(method, stays).to_bytes()
+}
+
+// Writes the answer, or what is left of it.
+private fn send(wire: Wire, reply: Reply, res: http.Response, method: String) -> Bool {
+  let all = whole(res, method, true)
+  let body = method == "HEAD" ? 0 : res.body.len()
+  let head = all.len() - body
+  match reply.breaks {
+    Whole -> {
+      if reply.piece == 0 {
+        return wire.write(all)
+      }
+      in_pieces(wire, all, head, reply)
+    }
+    Dropped -> false
+    NoAnswer -> {
+      wait_for_end(wire)
+      false
+    }
+    HalfHead -> cut(wire, all.slice(0, head / 2))
+    HalfBody -> cut(wire, all.slice(0, head + body / 2))
+    NotHttp -> cut(wire, "220 mail.example.com ready\r\n".to_bytes())
+    BadChunks -> cut(wire, "HTTP/1.1 {res.code} OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nmany\r\n".to_bytes())
+    Endless -> {
+      endless(wire, res)
+      false
+    }
+  }
+}
+
+private fn cut(wire: Wire, part: Bytes) -> Bool {
+  let _ = wire.write(part)
+  false
+}
+
+private fn in_pieces(wire: Wire, all: Bytes, head: Int, reply: Reply) -> Bool {
+  let _ = wire.write(all.slice(0, head))
+  var at = head
+  while at < all.len() {
+    time.sleep(reply.every_ms)
+    let end = at + reply.piece < all.len() ? at + reply.piece : all.len()
+    if not wire.write(all.slice(at, end)) {
+      return false
+    }
+    at = end
+  }
+  true
+}
+
+// Until the program under test gives up and closes.
+private fn wait_for_end(wire: Wire) {
+  while true {
+    match wire.read(IDLE) ?? none {
+      some(_) -> {}
+      none -> return
+    }
+  }
+}
+
+private fn endless(wire: Wire, res: http.Response) {
+  let _ = wire.write("HTTP/1.1 {res.code} OK\r\nContent-Type: {res.content_type}\r\n\r\n".to_bytes())
+  let piece = "{res.body == "" ? "and so on " : res.body}".repeat(1024).to_bytes()
+  while wire.write(piece) {
+  }
+}

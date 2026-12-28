@@ -1,0 +1,21 @@
+import process
+
+type Order {
+  id: Int
+  city: String
+}
+
+fn orders() -> List[Order] {
+  [Order(1, "Laval"), Order(2, "Gaspe")]
+}
+
+// What a check says when it stops the test, or "nothing".
+fn message_of(check: fn()) -> String {
+  match process.wait(spawn check()) {
+    Crashed(message) -> {
+      // Without the " (at running/mock.bx:64)".
+      message.slice(0, message.find(" (at ") ?? message.len())
+    }
+    _ -> "nothing"
+  }
+}

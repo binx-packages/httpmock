@@ -1,0 +1,65 @@
+/*
+  speed: what a faked call costs a test. bench/run.sh runs this beside Go's
+  jarcoal/httpmock, gock and httptest, and Rust's wiremock and mockito.
+*/
+
+import http
+import httpmock
+import time
+
+type Order {
+  id: Int
+  city: String
+  lines: List[String]
+}
+
+let ORDER = Order(7, "Trois-Rivières", ["poutine", "tourtière", "bagel"])
+
+fn measure(name: String, times: Int, work: fn() -> !) -> ! {
+  var best = 9_000_000_000_000
+  for _round in 0..10 {
+    let start = time.now_ns()
+    for _i in 0..times {
+      work()
+    }
+    let took = (time.now_ns() - start) / times
+    best = took < best ? took : best
+  }
+  print("{name}\t{best}")
+}
+
+fn get(address: String) -> ! {
+  if http.get(address).body != "ok" {
+    return error("another answer")
+  }
+}
+
+fn post() -> ! {
+  if http.post("https://api.example.com/orders", ORDER).body != "ok" {
+    return error("another answer")
+  }
+}
+
+fn main() -> ! {
+  let one = httpmock.fake([httpmock.get("https://api.example.com/orders").answer(http.text("ok"))])
+  measure("A call inside the program, 1 rule", 1000, fn() => get("https://api.example.com/orders"))
+  one.stop()
+
+  var rules: List[httpmock.Rule] = []
+  for i in 0..100 {
+    rules.push(httpmock.get("https://api.example.com/orders/{i}").answer(http.text("ok")))
+  }
+  let many = httpmock.fake(rules)
+  measure("A call inside the program, the last of 100 rules", 1000, fn() => get("https://api.example.com/orders/99"))
+  many.stop()
+
+  let json = httpmock.fake([httpmock.post("https://api.example.com/orders").json(ORDER).answer(http.text("ok"))])
+  measure("A POST whose JSON is compared", 1000, post)
+  json.stop()
+
+  measure("Starting and ending one", 200, fn() => httpmock.fake([httpmock.get("/a")]).stop())
+
+  let real = httpmock.serve([httpmock.get("/orders").answer(http.text("ok"))])
+  measure("A call to a real server", 300, fn() => get("{real.address}/orders"))
+  real.stop()
+}

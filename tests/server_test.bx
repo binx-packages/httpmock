@@ -1,0 +1,231 @@
+import http
+import httpmock
+import net
+import process
+import running.{server}
+import tests.helping.{message_of}
+import time
+import tls
+
+// What the client says when it gets no answer, "answered" when it does.
+fn trouble(call: http.Pending, address: String) -> String {
+  match call.get(address) {
+    ok(_) -> "answered"
+    err(Unavailable) -> "unavailable"
+    err(e) -> "other: {e.message}"
+  }
+}
+
+fn test_a_real_server() -> ! {
+  let m = httpmock.serve([
+    httpmock.post('/orders/{id}').answer_with(fn(got: httpmock.Got) => http.text("{got.param("id").text() ?? ""} {got.body}").status(201).with_header("X-A", "b")),
+    httpmock.head("/head").answer(http.text("12345")),
+    httpmock.get("/late").after(20).answer(http.text("late")),
+  ])
+  assert_eq(m.address.starts_with("http://127.0.0.1:"), true)
+  let res = http.with_token("abc").with_body("poutine", "text/plain").send("POST", "{m.address}/orders/7?x=1")
+  assert_eq(res.code, 201)
+  assert_eq(res.body, "7 poutine")
+  assert_eq(res.header_of("X-A"), "b")
+  assert_eq(http.head("{m.address}/head").header_of("Content-Length"), "5")
+  assert_eq(http.get("{m.address}/late").body, "late")
+
+  let got = m.received()[0]
+  assert_eq(got.address, "{m.address}/orders/7?x=1")
+  assert_eq(got.header("content-type"), "text/plain")
+  m.assert_sent(httpmock.post("/orders/7").token("abc").body("poutine"))
+  m.stop()
+  assert_eq(trouble(http.connect_timeout(500), "{m.address}/late").starts_with("unavailable"), true)
+}
+
+fn test_a_request_no_rule_takes_gets_a_501_that_says_why() -> ! {
+  let m = httpmock.serve([httpmock.get("/a").query("page", "1")])
+  let res = http.get("{m.address}/a")
+  assert_eq(res.code, 501)
+  assert_eq(res.body, "httpmock: GET {m.address}/a came, and no rule takes it\n    the nearest is GET /a:\n      query page: expected \"1\", and it isn't there\n")
+  m.cancel()
+}
+
+fn test_broken_answers() -> ! {
+  let body = http.text("bonjour".repeat(100))
+  let kinds = ["dropped", "half-head", "half-body", "not-http", "bad-chunks"]
+  let m = httpmock.serve([
+    httpmock.get("/dropped").answer(body).breaks("dropped"),
+    httpmock.get("/half-head").answer(body).breaks("half-head"),
+    httpmock.get("/half-body").answer(body).breaks("half-body"),
+    httpmock.get("/not-http").answer(body).breaks("not-http"),
+    httpmock.get("/bad-chunks").answer(body).breaks("bad-chunks"),
+    httpmock.get("/no-answer").breaks("no-answer"),
+    httpmock.get("/endless").breaks("endless"),
+    httpmock.get("/endless-text").answer(http.text("x")).breaks("endless"),
+  ])
+  for kind in kinds {
+    let said = trouble(http.request(), "{m.address}/{kind}")
+    assert_eq("{kind} {said == "answered"}", "{kind} false")
+  }
+  assert_eq(trouble(http.timeout(200), "{m.address}/no-answer").starts_with("unavailable"), true)
+  assert_eq(trouble(http.max_size(100_000), "{m.address}/endless").starts_with("other"), true)
+  assert_eq(trouble(http.max_size(100_000), "{m.address}/endless-text").starts_with("other"), true)
+  m.stop()
+}
+
+fn test_a_dropped_connection_then_an_answer() -> ! {
+  let m = httpmock.serve([httpmock.get("/a").breaks("dropped").then(http.text("at last")).times(2)])
+  assert_eq(http.retry(1, 0).get("{m.address}/a").body, "at last")
+  m.stop()
+}
+
+fn test_a_slow_answer() -> ! {
+  let m = httpmock.serve([httpmock.get("/a").answer(http.text("x".repeat(100))).slowly(30, 20), httpmock.get("/b").answer(http.text("x".repeat(1000))).slowly(1, 100)])
+  let start = time.now_ms()
+  assert_eq(http.get("{m.address}/a").body.len(), 100)
+  assert_eq(time.now_ms() - start >= 80, true)
+  assert_eq(trouble(http.timeout(250), "{m.address}/b").starts_with("unavailable"), true)
+  m.stop()
+}
+
+fn test_a_function_that_stops_gives_a_500() -> ! {
+  let m = httpmock.serve([httpmock.get("/a").answer_with(fn(got: httpmock.Got) => http.text("{1 / (got.query("n").int() ?? 0)}"))])
+  assert_eq(http.get("{m.address}/a").code, 500)
+  assert_eq(m.problems()[0].contains("the rule's function stopped"), true)
+  m.cancel()
+}
+
+fn test_real_is_not_for_servers() {
+  assert_eq(
+    message_of(fn() => serve_real()),
+    "httpmock: GET /a: `real` is for httpmock.fake, where a request has the address of a real server",
+  )
+}
+
+fn serve_real() {
+  match httpmock.serve([httpmock.get("/a").real()]) {
+    ok(m) -> m.cancel()
+    err(_) -> {}
+  }
+}
+
+// ================================================================ bytes on the wire
+
+// What the server says to these bytes, until it closes or is quiet.
+fn say(m: httpmock.Mock, pieces: List[String]) -> String! {
+  let conn = net.connect("127.0.0.1", port_of(m))
+  for piece in pieces {
+    let _ = conn.write(piece)
+    time.sleep(5)
+  }
+  var out = ""
+  while true {
+    match conn.read_within(10_000) {
+      some(more) -> out += more
+      none -> break
+    }
+  }
+  conn.close()
+  out
+}
+
+fn port_of(m: httpmock.Mock) -> Int {
+  m.address.slice((m.address.find("1:") ?? 0) + 2, m.address.len()).to_int() ?? 0
+}
+
+fn test_requests_in_pieces_and_in_a_row() -> ! {
+  let m = httpmock.serve([httpmock.any("*").answer_with(fn(got: httpmock.Got) => http.text("<{got.method} {got.path()} {got.body}>"))])
+  let said = say(m, ["GET /a HT", "TP/1.1\r\n\r", "\nPOST /b HTTP/1.1\r\nContent-Length: 5\r\n\r\nab", "cdeGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"])
+  for part in ["<GET /a >", "<POST /b abcde>", "<GET /c >"] {
+    assert_eq("{part} {said.contains(part)}", "{part} true")
+  }
+  assert_eq(m.received()[0].address, "http://localhost/a")
+
+  let chunks = say(m, [
+    "POST /d HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+    "3\r\nabc\r\nA;x=1\r\n01234567",
+    "89\r\n0",
+    "\r\n\r\nGET /e HTTP/1.0\r\n\r\n",
+  ])
+  assert_eq(chunks.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"), true)
+  assert_eq(chunks.contains("<POST /d abc0123456789>"), true)
+  assert_eq(chunks.contains("<GET /e >"), true)
+  m.stop()
+}
+
+// A program with HTTP_PROXY sends the whole address.
+fn test_as_a_proxy() -> ! {
+  let m = httpmock.serve([httpmock.get("api.example.com/a").answer(http.text("proxied"))])
+  let said = say(m, ["GET http://api.example.com/a HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n"])
+  assert_eq(said.ends_with("proxied"), true)
+  m.stop()
+}
+
+fn test_what_is_no_request_is_refused() -> ! {
+  let m = httpmock.serve_with([httpmock.any("*")], httpmock.Serving(most_bytes: 10))
+  let tries = [
+    ["GET /\r\n\r\n", "400"],
+    ["GET / FTP/1.1\r\n\r\n", "400"],
+    ["\r\n\r\n", "400"],
+    ["GET / HTTP/1.1\r\nno header\r\n\r\n", "400"],
+    ["GET / HTTP/1.1\r\n: x\r\n\r\n", "400"],
+    ["POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n", "400"],
+    ["POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", "400"],
+    ["POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\n", "413"],
+    ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nfff\r\n", "413"],
+    ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n", "400"],
+    ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", "400"],
+    ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nfffffffff\r\n", "400"],
+    ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{"0".repeat(2000)}", "400"],
+    ["GET /{"a".repeat(70_000)}", "431"],
+  ]
+  for one in tries {
+    let said = say(m, [one[0]])
+    assert_eq("{one[0].len()} {said.starts_with("HTTP/1.1 {one[1]}") ? "" : said}", "{one[0].len()} ")
+  }
+  let conn = net.connect("127.0.0.1", port_of(m))
+  let _ = conn.write_bytes(Bytes.from_list([71, 255, 13, 10, 13, 10]) ?? "".to_bytes())
+  assert_eq((conn.read() ?? "").starts_with("HTTP/1.1 400"), true)
+  conn.close()
+  assert_eq(m.received(), [])
+  m.stop()
+}
+
+fn test_https_with_your_certificate() -> ! {
+  let m = httpmock.serve_with([httpmock.get("/a").answer(http.text("sealed"))], httpmock.Serving(cert: "tests/data/cert.pem", key: "tests/data/key.pem"))
+  assert_eq(m.address.starts_with("https://localhost:"), true)
+  assert_eq(http.with_ca("tests/data/cert.pem").get("{m.address}/a").body, "sealed")
+  assert_eq(m.received()[0].address, "{m.address}/a")
+  m.stop()
+  match httpmock.serve_with([], httpmock.Serving(cert: "tests/data/none.pem", key: "tests/data/none.pem")) {
+    ok(_) -> panic("no such certificate")
+    err(_) -> {}
+  }
+}
+
+fn test_a_client_that_stops_reading() -> ! {
+  let m = httpmock.serve([httpmock.get("/a").answer(http.text("x".repeat(5_000_000))).slowly(1_000_000, 5)])
+  let conn = net.connect("127.0.0.1", port_of(m))
+  let _ = conn.write("GET /a HTTP/1.1\r\n\r\n")
+  let _ = conn.read()
+  conn.close()
+  time.sleep(50)
+  assert_eq(http.get("{m.address}/a").body.len(), 5_000_000)
+  m.stop()
+}
+
+// A connection that closes, in the middle of a request or before one, ends the
+// process that serves it.
+fn test_connections_that_end() -> ! {
+  for sealed in [false, true] {
+    for text in ["", "GET /a HTTP/1.1\r\n", "POST /a HTTP/1.1\r\nContent-Length: 9\r\n\r\nab"] {
+      let listener = net.listen_on("127.0.0.1", 0)
+      let client = net.connect("127.0.0.1", listener.port)
+      let _ = client.write(text)
+      client.close()
+      let conn = listener.accept() ?? net.Conn(-1)
+      let secure = tls.listen_on("127.0.0.1", 0, "tests/data/cert.pem", "tests/data/key.pem")
+      let wire = if sealed { server.Sealed(tls.wrap(conn, secure.config) ?? tls.Conn(0, 0)) } else { server.Open(conn) }
+      let work = spawn server.serve(wire, httpmock.Serving(), channel())
+      assert_eq(process.wait_within(work, 5_000) ?? process.Stopped("still running"), process.Finished)
+      secure.close_listener()
+      listener.close_listener()
+    }
+  }
+}

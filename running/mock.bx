@@ -1,0 +1,287 @@
+/*
+  mock: what a test holds. It says which rules there are, and what came.
+*/
+
+import fs
+import process
+import rules.got.{Got}
+import rules.rule.{Rule, times_text}
+import running.book.{Note, State, keep_book}
+import running.inside
+import running.server.{Running, Serving, start}
+import tapes.tape.{Tape}
+import tapes.taped.{read_tape, write_tape}
+
+type Mock {
+  private inbox: Channel[Note]
+
+  // The address of a real server, "http://127.0.0.1:49152", or "" for one
+  // inside the program.
+  address: String = ""
+  private name: String = ""
+  private before: String = ""
+  private running: Running? = none
+
+  // One more rule, after those there are.
+  fn add(self, rule: Rule) {
+    fits(rule, self.address != "")
+    self.inbox.send(book.AddRule(rule))
+  }
+
+  // ---- what came
+
+  // Every request so far, in the order they came.
+  fn received(self) -> List[Got] {
+    self.look().came
+  }
+
+  // How often this rule would have been used by what came: its counts and
+  // answers don't matter.
+  fn count(self, rule: Rule) -> Int {
+    var n = 0
+    for got in self.received() {
+      n += fits_rule(rule, got) ? 1 : 0
+    }
+    n
+  }
+
+  // Everything that isn't as the rules say: requests that no rule took, and
+  // rules used too rarely.
+  fn problems(self) -> List[String] {
+    problems_of(self.look())
+  }
+
+  // ---- checks: each stops the test when it isn't so
+
+  // No problems.
+  fn check(self) {
+    must_be_none(self.problems())
+  }
+
+  fn assert_sent(self, rule: Rule) {
+    let all = self.received()
+    if self.count(rule) == 0 {
+      panic("httpmock: {rule.name()} was expected, and didn't come{closest(rule, all)}")
+    }
+  }
+
+  fn assert_not_sent(self, rule: Rule) {
+    let n = self.count(rule)
+    if n > 0 {
+      panic("httpmock: {rule.name()} came {times_text(n)}, and shouldn't{listed(self.received())}")
+    }
+  }
+
+  fn assert_sent_times(self, rule: Rule, times: Int) {
+    let n = self.count(rule)
+    if n != times {
+      panic("httpmock: {rule.name()} came {times_text(n)}, expected {times}{listed(self.received())}")
+    }
+  }
+
+  // So many requests in all.
+  fn assert_sent_count(self, times: Int) {
+    let all = self.received()
+    if all.len() != times {
+      panic("httpmock: {all.len()} requests came, expected {times}{listed(all)}")
+    }
+  }
+
+  fn assert_nothing_sent(self) {
+    self.assert_sent_count(0)
+  }
+
+  // These came in this order. Others may be between them.
+  fn assert_in_order(self, rules: List[Rule]) {
+    let all = self.received()
+    var next = 0
+    for got in all {
+      if next < rules.len() and fits_rule(rules[next], got) {
+        next += 1
+      }
+    }
+    if next < rules.len() {
+      panic("httpmock: {rules[next].name()} was expected as number {next + 1}, and didn't come then{listed(all)}")
+    }
+  }
+
+  // ---- the end
+
+  // Forgets what came and how often each rule was used. The rules stay.
+  fn forget(self) {
+    self.inbox.send(book.Forget)
+  }
+
+  // Ends it: requests go to real servers again, a tape is written, and then
+  // `check`.
+  fn stop(self) -> ! {
+    let state = self.end()
+    let problems = problems_of(state)
+    // A test that went wrong leaves the tape as it was.
+    if problems.len() == 0 and state.heard {
+      match state.tape {
+        some(tape) -> write_tape(tape.path, state.calls)
+        none -> {}
+      }
+    }
+    must_be_none(problems)
+  }
+
+  // Ends it without a check, and without writing a tape.
+  fn cancel(self) {
+    let _ = self.end()
+  }
+
+  // ---- inside
+
+  private fn look(self) -> State {
+    let back: Channel[State] = channel()
+    self.inbox.send(book.Look(back))
+    back.receive() ?? State([])
+  }
+
+  private fn end(self) -> State {
+    if self.name != "" {
+      inside.give_back(self.name, self.before)
+    }
+    match self.running {
+      some(running) -> running.stop()
+      none -> {}
+    }
+    let back: Channel[State] = channel()
+    self.inbox.send(book.End(back))
+    back.receive() ?? State([])
+  }
+}
+
+// ================================================================ starting
+
+private fn fits(rule: Rule, real_server: Bool) {
+  if rule.needs_server() and not real_server {
+    panic("httpmock: {rule.name()}: an answer that breaks or comes slowly needs a real connection: use httpmock.serve")
+  }
+  if rule.asks_real() and real_server {
+    panic("httpmock: {rule.name()}: `real` is for httpmock.fake, where a request has the address of a real server")
+  }
+}
+
+private fn open(state: State) -> Channel[Note] {
+  let inbox: Channel[Note] = channel()
+  let _ = spawn keep_book(state, inbox)
+  inbox
+}
+
+private fn in_place(state: State) -> Mock {
+  for rule in state.rules {
+    fits(rule, false)
+  }
+  let before = process.get(inside.PLACE) ?? ""
+  let inbox = open(state)
+  Mock(inbox, name: inside.take_over(inbox), before: before)
+}
+
+// Answers the requests of this program, and of the processes it starts from
+// now on, by these rules. Nothing leaves the program.
+fn fake(rules: List[Rule]) -> Mock {
+  in_place(State(rules))
+}
+
+// A real server on this computer that answers by these rules. Your program
+// needs its `address`.
+fn serve(rules: List[Rule]) -> Mock! {
+  serve_with(rules, Serving())
+}
+
+fn serve_with(rules: List[Rule], serving: Serving) -> Mock! {
+  for rule in rules {
+    fits(rule, true)
+  }
+  let inbox = open(State(rules))
+  let running = start(serving, inbox)
+  Mock(inbox, address: "{serving.cert == "" ? "http://127.0.0.1" : "https://localhost"}:{running.port}", running: running)
+}
+
+// The first time, real servers answer, and `stop` writes it to this file. From
+// then on the file answers.
+fn record(path: String) -> Mock! {
+  record_with(Tape(path))
+}
+
+fn record_with(tape: Tape) -> Mock! {
+  let there = fs.exists(tape.path)
+  let now = tape.from(there)
+  var state = State([], tape: now)
+  if there and now.plays() {
+    state.calls = read_tape(now.path)
+  }
+  for _ in state.calls {
+    state.played.push(false)
+  }
+  in_place(state)
+}
+
+// ================================================================ saying what is wrong
+
+private fn must_be_none(problems: List[String]) {
+  if problems.len() > 0 {
+    panic("httpmock: {problems.join("\n  ")}")
+  }
+}
+
+private fn problems_of(state: State) -> List[String] {
+  var out = state.strays
+  for i in 0..state.rules.len() {
+    let wrong = state.rules[i].wrong_count(state.used[i])
+    if wrong != "" {
+      out.push(wrong)
+    }
+  }
+  out
+}
+
+private fn fits_rule(rule: Rule, got: Got) -> Bool {
+  match rule.place(got) {
+    some(params) -> {
+      var own = got
+      own.params = params
+      rule.differences(own).len() == 0
+    }
+    none -> false
+  }
+}
+
+// What came, for a message.
+private fn listed(all: List[Got]) -> String {
+  if all.len() == 0 {
+    return ": nothing came"
+  }
+  var out = "\n    what came:"
+  for i in 0..all.len() {
+    if i == 20 {
+      return "{out}\n      and {all.len() - 20} more"
+    }
+    out += "\n      {all[i].line()}"
+  }
+  out
+}
+
+// The request to the same address that came closest, or all of them.
+private fn closest(rule: Rule, all: List[Got]) -> String {
+  var best: List[String] = []
+  var line = ""
+  for got in all {
+    match rule.place(got) {
+      some(params) -> {
+        var own = got
+        own.params = params
+        let said = rule.differences(own)
+        if line == "" or said.len() < best.len() {
+          best = said
+          line = got.line()
+        }
+      }
+      none -> {}
+    }
+  }
+  line == "" ? listed(all) : "\n    the nearest is {line}:\n      {best.join("\n      ")}"
+}

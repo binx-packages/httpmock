@@ -1,0 +1,92 @@
+/*
+  got: a request of the program under test, as it came.
+*/
+
+import http
+import url
+
+type Got {
+  method: String
+
+  // The whole address: "https://api.example.com/cities/montreal?lang=fr".
+  address: String
+  headers: List[http.Header] = []
+
+  // The body, and the same as bytes. Of bytes that aren't UTF-8, `body` is "".
+  body: String = ""
+  data: Bytes = "".to_bytes()
+
+  // What the rule's address calls `{id}`: see `param`.
+  params: Map[String, String] = {}
+
+  // A header (any case), or none.
+  fn header(self, name: String) -> String? {
+    let want = name.lower()
+    for h in self.headers {
+      if h.name.lower() == want {
+        return h.value
+      }
+    }
+    none
+  }
+
+  // A value of the address: `got.query("page").int() ?? 1`.
+  fn query(self, name: String) -> url.Value {
+    url.value_in(self.query_string(), name)
+  }
+
+  // A field of a form that was sent.
+  fn form(self, name: String) -> url.Value {
+    url.value_in(self.body, name)
+  }
+
+  // The part of the address that the rule calls `{name}`.
+  fn param(self, name: String) -> url.Value {
+    url.value(name, self.params[name])
+  }
+
+  // "api.example.com", with the port when the address has one.
+  fn host(self) -> String {
+    let rest = self.rest()
+    rest.slice(0, ends(rest, "/?"))
+  }
+
+  // "/cities/montreal", as it was sent.
+  fn path(self) -> String {
+    let rest = self.rest()
+    let from = ends(rest, "/?")
+    let path = rest.slice(from, from + ends(rest.slice(from, rest.len()), "?"))
+    path == "" ? "/" : path
+  }
+
+  // What follows the `?`, or "".
+  fn query_string(self) -> String {
+    let at = ends(self.address, "?")
+    at < self.address.len() ? self.address.slice(at + 1, self.address.len()) : ""
+  }
+
+  // The address without its scheme.
+  fn rest(self) -> String {
+    match self.address.find("://") {
+      some(at) -> self.address.slice(at + 3, self.address.len())
+      none -> self.address
+    }
+  }
+
+  // "GET https://api.example.com/cities": for messages.
+  fn line(self) -> String {
+    "{self.method} {self.address}"
+  }
+}
+
+// Where the first of these characters is in `text`, or its end.
+private fn ends(text: String, marks: String) -> Int {
+  for i in 0..text.len() {
+    for k in 0..marks.len() {
+      if text.byte(i) == marks.byte(k) {
+        return i
+      }
+    }
+  }
+  text.len()
+}

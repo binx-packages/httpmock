@@ -1,0 +1,239 @@
+import fs
+import http
+import httpmock
+import tests.helping.{message_of}
+
+// The "real" servers of these tests, on this computer.
+fn town() -> httpmock.Mock! {
+  httpmock.serve([
+    httpmock.get('/cities/{name}').answer_with(fn(got: httpmock.Got) => http.text("{got.param("name").text() ?? ""} {got.header("Authorization") ?? "nobody"}").with_header("Set-Cookie", "session=abcdefgh1234")),
+    httpmock.post("/login").answer(http.text("\{\"access_token\":\"tok-123456789\",\"city\":\"Laval\"}")),
+    httpmock.get("/picture").answer(http.bytes(Bytes.from_list([137, 80, 255, 0]) ?? "".to_bytes(), "image/png")),
+    httpmock.get("/moved").answer(http.redirect("/cities/laval")),
+    httpmock.get("/slow").after(40).answer(http.text("slow")),
+    httpmock.any("/echo").answer_with(fn(got: httpmock.Got) => http.text("{got.header("Content-Type") ?? ""} {got.body}")),
+  ])
+}
+
+fn file() -> String! {
+  "{fs.temp_dir()}/tapes/town.json"
+}
+
+fn test_the_first_time_records_and_then_plays() -> ! {
+  let real = town()
+  let path = file()
+  for round in 0..2 {
+    let m = httpmock.record(path)
+    let res = http.with_token("s3cret-token").get("{real.address}/cities/laval")
+    // What the program gets the first time is the real answer.
+    assert_eq(res.body, round == 0 ? "laval Bearer s3cret-token" : "laval [removed]")
+    assert_eq(http.get("{real.address}/cities/gaspe").body, "gaspe nobody")
+    let picture = http.get("{real.address}/picture")
+    assert_eq(picture.body.to_bytes().hex(), "8950ff00")
+    assert_eq(picture.content_type, "image/png")
+    assert_eq(http.get("{real.address}/moved").body, "laval nobody")
+    m.stop()
+  }
+  assert_eq(real.received().len(), 5)
+
+  let text = fs.read(path)
+  for secret in ["s3cret-token", "abcdefgh1234"] {
+    assert_eq(text.contains(secret), false)
+  }
+  assert_eq(text.contains("look before you commit"), true)
+  let calls = httpmock.read_tape(path)
+  assert_eq(calls.len(), 5)
+  assert_eq(calls[0].method, "GET")
+  assert_eq(calls[0].got().path(), "/cities/laval")
+  real.stop()
+}
+
+fn test_secrets_of_a_login() -> ! {
+  let real = town()
+  let path = file()
+  for _round in 0..2 {
+    let m = httpmock.record(path)
+    let res = http.with_form({"user": "marie", "password": "poutine-au-fromage"}).send("POST", "{real.address}/login?key=k-987654321")
+    assert_eq(res.body.contains("Laval"), true)
+    m.stop()
+  }
+  let text = fs.read(path)
+  for secret in ["poutine-au-fromage", "k-987654321", "tok-123456789"] {
+    assert_eq("{secret} {text.contains(secret)}", "{secret} false")
+  }
+  assert_eq(real.received().len(), 1)
+  real.stop()
+}
+
+fn test_a_played_answer_is_used_once() -> ! {
+  let real = town()
+  let path = file()
+  let m = httpmock.record(path)
+  let _ = http.get("{real.address}/cities/laval")
+  m.stop()
+
+  let once = httpmock.record(path)
+  let _ = http.get("{real.address}/cities/laval")
+  let _ = http.get("{real.address}/cities/laval") catch http.text("")
+  let _ = http.get("{real.address}/cities/rimouski") catch http.text("")
+  let host = real.address
+  assert_eq(once.problems(), [
+    "GET {host}/cities/laval came, and no rule takes it\n    {path} has 1 like it, but played already, or with another query or body",
+    "GET {host}/cities/rimouski came, and no rule takes it\n    {path} has nothing like it, among 1 calls",
+  ])
+  once.cancel()
+
+  let again = httpmock.record_with(httpmock.Tape(path, again: true))
+  for _i in 0..3 {
+    assert_eq(http.get("{host}/cities/laval").body, "laval nobody")
+  }
+  again.stop()
+  assert_eq(real.received().len(), 1)
+  real.stop()
+}
+
+fn test_modes() -> ! {
+  let real = town()
+  let path = file()
+  let laval = "{real.address}/cities/laval"
+  let gaspe = "{real.address}/cities/gaspe"
+
+  // Only plays, and there's no file.
+  let play = httpmock.record_with(httpmock.Tape(path, mode: "play"))
+  assert_eq((http.get(laval) catch http.text("no")).body, "no")
+  play.cancel()
+  assert_eq(fs.exists(path), false)
+
+  let first = httpmock.record_with(httpmock.Tape(path, mode: "add", again: true))
+  let _ = http.get(laval)
+  let _ = http.get(laval)
+  first.stop()
+  assert_eq(real.received().len(), 1)
+
+  let add = httpmock.record_with(httpmock.Tape(path, mode: "add"))
+  let _ = http.get(laval)
+  let _ = http.get(gaspe)
+  add.stop()
+  assert_eq(real.received().len(), 2)
+  assert_eq(httpmock.read_tape(path).len(), 2)
+
+  let over = httpmock.record_with(httpmock.Tape(path, mode: "record"))
+  let _ = http.get(gaspe)
+  over.stop()
+  assert_eq(real.received().len(), 3)
+  assert_eq(httpmock.read_tape(path).len(), 1)
+  real.stop()
+}
+
+fn test_only_reading() -> ! {
+  let real = town()
+  let m = httpmock.record_with(httpmock.Tape(file(), only_reading: true))
+  let _ = http.get("{real.address}/cities/laval")
+  let _ = http.post("{real.address}/echo", [1]) catch http.text("")
+  assert_eq(real.received().len(), 1)
+  assert_eq(m.problems().len(), 1)
+  m.cancel()
+  real.stop()
+}
+
+fn test_your_own_cleaning_and_any_body() -> ! {
+  let real = town()
+  let path = file()
+  let host = real.address
+  let clean = fn(call: httpmock.Taped) => with_address(call, call.address.replace(host, "https://town.example"))
+  for round in 0..2 {
+    let m = httpmock.record_with(httpmock.Tape(path, clean: clean, same_body: false))
+    assert_eq(http.post("{host}/echo", ["round {round}"]).body, "application/json [\"round 0\"]")
+    m.stop()
+  }
+  assert_eq(httpmock.read_tape(path)[0].address, "https://town.example/echo")
+  real.stop()
+}
+
+fn with_address(call: httpmock.Taped, address: String) -> httpmock.Taped {
+  var out = call
+  out.address = address
+  out
+}
+
+fn test_another_body_is_another_request() -> ! {
+  let real = town()
+  let path = file()
+  for _round in 0..2 {
+    let m = httpmock.record(path)
+    assert_eq(http.post("{real.address}/echo", [2]).body, "application/json [2]")
+    assert_eq(http.with_body("a=1", "x").send("POST", "{real.address}/echo").body, "application/x-www-form-urlencoded a=1")
+    assert_eq(http.with_body("a b", "x").send("POST", "{real.address}/echo").body, "text/plain; charset=utf-8 a b")
+    let own = http.with_headers({"Content-Type": "text/csv"}).with_body("a,b", "x").send("POST", "{real.address}/echo")
+    assert_eq(own.body.ends_with("a,b"), true)
+    m.stop()
+  }
+  assert_eq(real.received().len(), 4)
+  real.stop()
+}
+
+fn test_answers_take_their_time() -> ! {
+  let real = town()
+  let path = file()
+  let m = httpmock.record(path)
+  let _ = http.get("{real.address}/slow")
+  m.stop()
+  assert_eq(httpmock.read_tape(path)[0].ms >= 35, true)
+  let slow = httpmock.record_with(httpmock.Tape(path, waits: true))
+  assert_eq(http.get("{real.address}/slow").body, "slow")
+  slow.stop()
+  real.stop()
+}
+
+fn test_rules_go_before_the_tape() -> ! {
+  let real = town()
+  let path = file()
+  let m = httpmock.record(path)
+  m.add(httpmock.get("/cities/laval").answer(http.text("mine")))
+  assert_eq(http.get("{real.address}/cities/laval").body, "mine")
+  m.stop()
+  assert_eq(fs.exists(path), false)
+  assert_eq(real.received(), [])
+  real.stop()
+}
+
+fn test_a_test_with_problems_leaves_the_tape() -> ! {
+  let real = town()
+  let path = file()
+  assert_eq(message_of(fn() => fails(path, real.address)).contains("the real server didn't answer"), true)
+  assert_eq(fs.exists(path), false)
+  real.stop()
+}
+
+fn fails(path: String, host: String) {
+  let m = httpmock.record(path) catch _e {
+    return
+  }
+  let _ = http.get("{host}/cities/laval") catch http.text("")
+  let _ = http.get("http://127.0.0.1:1/") catch http.text("")
+  m.stop() catch _e {}
+}
+
+fn test_files_that_are_no_tapes() -> ! {
+  let path = "{fs.temp_dir()}/x.json"
+  fs.write(path, "poutine")
+  match httpmock.record(path) {
+    ok(_) -> panic("not a tape")
+    err(e) -> assert_eq(e.message.starts_with("httpmock: {path} isn't a tape"), true)
+  }
+  assert_eq(httpmock.Taped("GET", "/", answer_base64: "%%").response().body, "")
+  match httpmock.read_tape("{path}.none") {
+    ok(_) -> panic("no file")
+    err(e) -> assert_eq(e.message.contains("no such file"), true)
+  }
+}
+
+fn test_real_servers_for_some_addresses() -> ! {
+  let real = town()
+  let host = real.address.replace("http://", "")
+  let m = httpmock.fake([httpmock.get("{host}/cities/*").real(), httpmock.any("*").answer(http.text("fake"))])
+  assert_eq(http.get("{real.address}/cities/laval").body, "laval nobody")
+  assert_eq(http.get("https://api.example.com/").body, "fake")
+  m.stop()
+  real.stop()
+}

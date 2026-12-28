@@ -1,0 +1,29 @@
+import httpmock
+import tests.helping.{message_of}
+
+fn made(address: String) {
+  let _ = httpmock.get(address)
+}
+
+fn test_mistakes_in_an_address() {
+  let tries = [
+    ["", "a rule needs an address, such as \"/orders\", or \"*\" for all"],
+    ["ftp://example.com/a", "ftp://example.com/a isn't an http address"],
+    ["https:///a", "https:///a has no host"],
+    ["/a/x\{id}", "\{name} takes a whole part of the path, between two /: /a/x\{id}"],
+    ["/a/\{}", "\{name} takes a whole part of the path, between two /: /a/\{}"],
+    ["/*/\{id}", "with a \{name}, a * can only be the last part: /*/\{id}"],
+    ["/\{id}/a*", "with a \{name}, a * can only be the last part: /\{id}/a*"],
+  ]
+  for one in tries {
+    assert_eq("{one[0]}: {message_of(fn() => made(one[0]))}", "{one[0]}: httpmock: {one[1]}")
+  }
+}
+
+fn test_slowly_needs_a_piece() {
+  assert_eq(message_of(fn() => slow()), "httpmock: slowly(0, 5): a piece has at least 1 byte")
+}
+
+fn slow() {
+  let _ = httpmock.get("/a").slowly(0, 5)
+}

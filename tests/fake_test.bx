@@ -1,0 +1,233 @@
+import http
+import httpmock
+import json
+import process
+import tests.helping.{Order, message_of, orders}
+
+let API = "https://api.example.com"
+
+// ================================================================ in place of the internet
+
+fn test_a_program_that_calls_others() -> ! {
+  let shop = httpmock.fake([
+    httpmock.get('api.example.com/orders/{id}').answer(http.json(Order(7, "Laval"))),
+    httpmock.post("api.example.com/orders").json(Order(0, "Laval")).answer(http.json(Order(8, "Laval")).status(201)).times(1),
+  ])
+  let order: Order = json.decode(http.get("{API}/orders/7").body)
+  assert_eq(order.city, "Laval")
+  assert_eq(http.post("{API}/orders", Order(0, "Laval")).code, 201)
+  shop.assert_sent(httpmock.get("/orders/7"))
+  shop.stop()
+}
+
+fn test_answers_in_order_and_the_last_one_stays() -> ! {
+  let m = httpmock.fake([httpmock.get("/a").answer(http.text("1").status(503)).then(http.text("2")).then(http.text("3"))])
+  var said = ""
+  for _i in 0..4 {
+    said += http.get("{API}/a").body
+  }
+  assert_eq(said, "1233")
+  // What the client does with a 503 is tried too.
+  m.forget()
+  assert_eq(http.retry(1, 0).get("{API}/a").body, "2")
+  m.stop()
+}
+
+fn test_an_answer_made_from_the_request() -> ! {
+  let m = httpmock.fake([
+    httpmock.any('/cities/{city}').answer_with(fn(got: httpmock.Got) => http.text("{got.method} {got.param("city").text() ?? ""} {got.query("page").int() ?? 1}")),
+  ])
+  assert_eq(http.get("{API}/cities/trois%20rivieres?page=3").body, "GET trois rivieres 3")
+  assert_eq(http.delete("{API}/cities/laval").body, "DELETE laval 1")
+  m.stop()
+}
+
+fn test_without_an_answer_it_is_an_empty_200() -> ! {
+  let m = httpmock.fake([httpmock.any("*")])
+  let res = http.get("{API}/x")
+  assert_eq(res.code, 200)
+  assert_eq(res.body, "")
+  m.stop()
+}
+
+fn test_processes_that_the_test_starts() -> ! {
+  let m = httpmock.fake([httpmock.get("/a").answer(http.text("a")), httpmock.get("/b").after(20).answer(http.text("b"))])
+  let answers = http.pool([http.request().call("GET", "{API}/b"), http.request().call("GET", "{API}/a")])
+  let b = answers[0]?
+  let a = answers[1]?
+  assert_eq(b.body + a.body, "ba")
+  m.assert_sent_count(2)
+  m.stop()
+}
+
+fn test_a_late_answer() -> ! {
+  let m = httpmock.fake([httpmock.get("/late").answer(http.text("x")).after(30)])
+  assert_eq(http.get("{API}/late").body, "x")
+  m.stop()
+}
+
+fn test_one_inside_another() -> ! {
+  let outer = httpmock.fake([httpmock.any("*").answer(http.text("outer"))])
+  let inner = httpmock.fake([httpmock.any("*").answer(http.text("inner"))])
+  assert_eq(http.get("{API}/").body, "inner")
+  assert_eq(http.sent().len(), 1)
+  inner.stop()
+  assert_eq(http.get("{API}/").body, "outer")
+  outer.stop()
+  assert_eq(process.get("http.fake"), none)
+}
+
+fn test_rules_that_come_later() -> ! {
+  let m = httpmock.fake([])
+  m.add(httpmock.get("/a").answer(http.text("a")))
+  assert_eq(http.get("{API}/a").body, "a")
+  m.stop()
+}
+
+// ================================================================ what goes wrong
+
+fn test_a_request_that_no_rule_takes() -> ! {
+  let m = httpmock.fake([httpmock.get("/a")])
+  match http.get("{API}/b") {
+    ok(_) -> panic("answered")
+    err(e) -> assert_eq(e.message, "http.fake has no response for GET https://api.example.com/b")
+  }
+  assert_eq(m.problems(), ["GET https://api.example.com/b came, and no rule takes it\n    there are rules for: GET /a"])
+  m.forget()
+  m.stop()
+
+  let nothing = httpmock.fake([])
+  let _ = http.get("{API}/b") catch http.text("")
+  assert_eq(nothing.problems(), ["GET https://api.example.com/b came, and no rule takes it: there are no rules"])
+  nothing.cancel()
+}
+
+fn test_the_nearest_rule_says_why() -> ! {
+  let m = httpmock.fake([
+    httpmock.post("/orders").header("X-Shop", "laval").json(orders()).named("the order"),
+    httpmock.post("/orders").header("X-Shop", "laval").query("a", "1").json(orders()),
+  ])
+  let wrong = [Order(1, "Laval"), Order(3, "Gaspe")]
+  let _ = http.post("{API}/orders", wrong) catch http.text("")
+  assert_eq(m.problems(), [
+    "POST https://api.example.com/orders came, and no rule takes it\n    the nearest is the order:\n      header X-Shop: expected \"laval\", and it isn't there\n      json [1].id: expected 2, got 3",
+  ])
+  m.cancel()
+}
+
+fn test_many_rules_are_not_all_listed() -> ! {
+  var rules: List[httpmock.Rule] = []
+  for i in 0..12 {
+    rules.push(httpmock.get("/{i}"))
+  }
+  let m = httpmock.fake(rules)
+  let _ = http.get("{API}/x") catch http.text("")
+  assert_eq(m.problems()[0].ends_with("GET /8, GET /9, and 2 more"), true)
+  m.cancel()
+}
+
+fn test_how_many_times() -> ! {
+  let rules = [
+    httpmock.get("/once").times(1),
+    httpmock.get("/more").at_least(2),
+    httpmock.get("/few").at_most(1),
+    httpmock.get("/never").times(0),
+  ]
+  let m = httpmock.fake(rules)
+  assert_eq(m.problems(), ["GET /once was called 0 times, expected 1", "GET /more was called 0 times, expected at least 2"])
+  for path in ["once", "more", "more", "more", "few"] {
+    let _ = http.get("{API}/{path}")
+  }
+  assert_eq(m.problems(), [])
+  let _ = http.get("{API}/once") catch http.text("")
+  let _ = http.get("{API}/never") catch http.text("")
+  assert_eq(m.problems(), [
+    "GET https://api.example.com/once came, and no rule takes it\n    GET /once was used once already, and takes no more",
+    "GET https://api.example.com/never came, and no rule takes it\n    GET /never was used 0 times already, and takes no more",
+  ])
+  m.cancel()
+}
+
+fn test_after_its_times_the_next_rule_answers() -> ! {
+  let m = httpmock.fake([httpmock.get("/a").answer(http.text("1")).times(1), httpmock.get("/a").answer(http.text("2"))])
+  assert_eq(http.get("{API}/a").body + http.get("{API}/a").body, "12")
+  m.stop()
+}
+
+fn test_a_function_of_a_rule_that_stops() -> ! {
+  let m = httpmock.fake([httpmock.get("/a").answer_with(fn(got: httpmock.Got) => http.text("{10 / (got.query("n").int() ?? 0)}"))])
+  let _ = http.get("{API}/a?n=0") catch http.text("")
+  assert_eq(m.problems().len(), 1)
+  assert_eq(m.problems()[0].starts_with("GET https://api.example.com/a?n=0: the rule's function stopped: "), true)
+  m.cancel()
+}
+
+// ================================================================ checks
+
+fn test_checks_that_hold() -> ! {
+  let m = httpmock.fake([httpmock.any("*")])
+  m.assert_nothing_sent()
+  let _ = http.get("{API}/a")
+  let _ = http.post("{API}/b", ["poutine"])
+  m.assert_sent(httpmock.post("/b").json(["poutine"]))
+  m.assert_not_sent(httpmock.delete("*"))
+  m.assert_sent_times(httpmock.any("api.example.com/*"), 2)
+  m.assert_sent_count(2)
+  m.assert_in_order([httpmock.get("/a"), httpmock.post("/b")])
+  assert_eq(m.count(httpmock.get("*")), 1)
+  assert_eq(m.received()[1].body, "[\"poutine\"]")
+  assert_eq(message_of(fn() => m.check()), "nothing")
+  m.stop()
+}
+
+fn test_checks_that_fail_say_what_came() -> ! {
+  let m = httpmock.fake([httpmock.any("*")])
+  let came = "\n    what came:\n      GET https://api.example.com/a\n      GET https://api.example.com/b"
+  assert_eq(message_of(fn() => m.assert_sent(httpmock.get("/a"))), "httpmock: GET /a was expected, and didn't come: nothing came")
+  let _ = http.get("{API}/a")
+  let _ = http.get("{API}/b")
+  assert_eq(message_of(fn() => m.assert_sent(httpmock.get("/c"))), "httpmock: GET /c was expected, and didn't come{came}")
+  assert_eq(
+    message_of(fn() => m.assert_sent(httpmock.get("/a").query("page", "2"))),
+    "httpmock: GET /a was expected, and didn't come\n    the nearest is GET https://api.example.com/a:\n      query page: expected \"2\", and it isn't there",
+  )
+  assert_eq(message_of(fn() => m.assert_not_sent(httpmock.get("/a"))), "httpmock: GET /a came once, and shouldn't{came}")
+  assert_eq(message_of(fn() => m.assert_sent_times(httpmock.get("/a"), 2)), "httpmock: GET /a came once, expected 2{came}")
+  assert_eq(message_of(fn() => m.assert_nothing_sent()), "httpmock: 2 requests came, expected 0{came}")
+  assert_eq(
+    message_of(fn() => m.assert_in_order([httpmock.get("/b"), httpmock.get("/a")])),
+    "httpmock: GET /a was expected as number 2, and didn't come then{came}",
+  )
+  for _i in 0..20 {
+    let _ = http.get("{API}/a")
+  }
+  assert_eq(message_of(fn() => m.assert_nothing_sent()).ends_with("\n      and 2 more"), true)
+  m.add(httpmock.get("/z").times(2))
+  m.add(httpmock.get("/y").times(1))
+  assert_eq(message_of(fn() => m.check()), "httpmock: GET /z was called 0 times, expected 2\n  GET /y was called 0 times, expected 1")
+  m.cancel()
+}
+
+fn test_stop_checks_too() {
+  let m = httpmock.fake([httpmock.get("/z").times(1)])
+  let said = message_of(fn() => m.stop() catch _e {})
+  assert_eq(said, "httpmock: GET /z was called 0 times, expected 1")
+  // The test goes on with real requests all the same.
+  http.stop_faking()
+}
+
+fn test_answers_that_need_a_connection() {
+  let said = "httpmock: GET /a: an answer that breaks or comes slowly needs a real connection: use httpmock.serve"
+  assert_eq(message_of(fn() => started([httpmock.get("/a").breaks("dropped")])), said)
+  assert_eq(message_of(fn() => started([httpmock.get("/a").answer(http.text("x")).slowly(1, 1)])), said)
+  assert_eq(message_of(fn() => added(httpmock.get("/a").breaks("endless"))), said)
+}
+
+fn started(rules: List[httpmock.Rule]) {
+  let _ = httpmock.fake(rules)
+}
+
+fn added(rule: httpmock.Rule) {
+  let m = httpmock.fake([])
+  m.add(rule)
+}

@@ -1,0 +1,74 @@
+/*
+  tape: the settings of a recording.
+*/
+
+import tapes.secrets.{Secrets}
+import tapes.taped.{Taped}
+
+// When real servers are asked.
+enum Mode {
+  // Records when there's no file yet, and plays the file when there is one.
+  Once = "once"
+
+  // Only plays. What isn't in the file is a request that no rule takes: for CI.
+  Play = "play"
+
+  // Plays what is in the file, and records the rest into it.
+  Add = "add"
+
+  // Records everything again.
+  Record = "record"
+}
+
+type Tape {
+  // The file, such as "tests/tapes/weather.json".
+  path: String
+  mode: Mode = Once
+
+  // More names of headers, values and fields that are secrets, and names that
+  // look like secrets and may stay.
+  hide: List[String] = []
+  keep: List[String] = []
+
+  // Changes each call before it's written, after its secrets are removed.
+  clean: (fn(Taped) -> Taped)? = none
+
+  // Whether a request gets a recorded answer again when it was played already.
+  again: Bool = false
+
+  // Whether an answer takes as long as the real one did.
+  waits: Bool = false
+
+  // Whether a request with another body is another request.
+  same_body: Bool = true
+
+  // Only GET, HEAD and OPTIONS go to real servers.
+  only_reading: Bool = false
+
+  // The mode when the test starts, with or without a file.
+  fn from(self, there: Bool) -> Tape {
+    var out = self
+    if self.mode == Once {
+      out.mode = there ? Play : Add
+    }
+    out
+  }
+
+  fn plays(self) -> Bool {
+    self.mode != Record
+  }
+
+  // Whether a request with this method may go to a real server.
+  fn asks(self, method: String) -> Bool {
+    self.mode != Play and (not self.only_reading or ["GET", "HEAD", "OPTIONS"].contains(method))
+  }
+
+  // A call as it stands in the file.
+  fn cleaned(self, call: Taped) -> Taped {
+    let clean = Secrets(self.hide, self.keep).clean(call)
+    match self.clean {
+      some(own) -> own(clean)
+      none -> clean
+    }
+  }
+}

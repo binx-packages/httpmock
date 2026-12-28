@@ -1,0 +1,221 @@
+/*
+  book: the process that knows the rules, how often each was used, what came,
+  and the tape. All others ask it, so two requests at once count as two.
+*/
+
+import rules.got.{Got}
+import rules.reply.{Reply}
+import rules.rule.{Rule, times_text}
+import tapes.tape.{Tape}
+import tapes.taped.{Taped}
+
+// What to do with a request.
+type Plan {
+  got: Got
+
+  // None when no rule takes it.
+  reply: Reply? = none
+
+  // Ask the real server then, and tell the book with `Heard`.
+  hear: Bool = false
+
+  // Why no rule takes it.
+  why: String = ""
+}
+
+type State {
+  rules: List[Rule]
+
+  // How often each rule was used.
+  used: List[Int] = []
+  came: List[Got] = []
+  strays: List[String] = []
+
+  tape: Tape? = none
+  calls: List[Taped] = []
+  played: List[Bool] = []
+
+  // Whether the tape has something new to write.
+  heard: Bool = false
+}
+
+enum Note {
+  Ask(got: Got, back: Channel[Plan])
+  Heard(call: Taped)
+  AddRule(rule: Rule)
+  Look(back: Channel[State])
+
+  // A problem that isn't a request's.
+  Complain(what: String)
+  Forget
+  End(back: Channel[State])
+}
+
+fn keep_book(start: State, inbox: Channel[Note]) {
+  var state = start
+  for _ in state.rules {
+    state.used.push(0)
+  }
+  for note in inbox {
+    match note {
+      Ask(got, back) -> {
+        state = asked(state, got, back)
+      }
+      Heard(call) -> {
+        state = heard(state, call)
+      }
+      AddRule(rule) -> {
+        state.rules.push(rule)
+        state.used.push(0)
+      }
+      Look(back) -> back.send(state)
+      Complain(what) -> state.strays.push(what)
+      Forget -> {
+        state = forgotten(state)
+      }
+      End(back) -> {
+        back.send(state)
+        return
+      }
+    }
+  }
+}
+
+private fn forgotten(state: State) -> State {
+  var out = state
+  out.came = []
+  out.strays = []
+  for i in 0..out.used.len() {
+    out.used[i] = 0
+  }
+  out
+}
+
+// ================================================================ a request
+
+private fn asked(before: State, got: Got, back: Channel[Plan]) -> State {
+  var state = before
+  state.came.push(got)
+
+  for i in 0..state.rules.len() {
+    let rule = state.rules[i]
+    match rule.place(got) {
+      some(params) -> {
+        var own = got
+        own.params = params
+        if rule.takes(state.used[i]) and rule.differences(own).len() == 0 {
+          back.send(Plan(own, rule.reply_to(state.used[i])))
+          state.used[i] = state.used[i] + 1
+          return state
+        }
+      }
+      none -> {}
+    }
+  }
+
+  match state.tape {
+    some(tape) -> {
+      let at = on_tape(state, tape, got)
+      if at >= 0 {
+        let call = state.calls[at]
+        state.played[at] = true
+        back.send(Plan(got, Reply(call.response(), wait_ms: tape.waits ? call.ms : 0)))
+        return state
+      }
+      if tape.asks(got.method) {
+        back.send(Plan(got, hear: true))
+        return state
+      }
+    }
+    none -> {}
+  }
+
+  let why = "{got.line()} came, and no rule takes it{nearest(state, got)}"
+  state.strays.push(why)
+  back.send(Plan(got, why: why))
+  state
+}
+
+private fn heard(before: State, call: Taped) -> State {
+  var state = before
+  match state.tape {
+    some(tape) -> {
+      state.calls.push(tape.cleaned(call))
+      // What is recorded now is for the next time.
+      state.played.push(not tape.again)
+      state.heard = true
+    }
+    none -> {}
+  }
+  state
+}
+
+// Which recorded call is this one, or -1. Its secrets are removed first, as
+// they are on the tape.
+private fn on_tape(state: State, tape: Tape, got: Got) -> Int {
+  let clean = tape.cleaned(Taped(got.method, got.address, got.headers, got.body))
+  for i in 0..state.calls.len() {
+    let call = state.calls[i]
+    if call.method == got.method and call.address == clean.address and (not tape.same_body or call.body == clean.body) and (tape.again or not state.played[i]) {
+      return i
+    }
+  }
+  -1
+}
+
+// ================================================================ saying why
+
+// The rule that was closest, and what it wanted.
+private fn nearest(state: State, got: Got) -> String {
+  var best: List[String] = []
+  var name = ""
+  for i in 0..state.rules.len() {
+    let rule = state.rules[i]
+    match rule.place(got) {
+      some(params) -> {
+        var own = got
+        own.params = params
+        let said = rule.differences(own)
+        if said.len() == 0 {
+          return "\n    {rule.name()} was used {times_text(state.used[i])} already, and takes no more"
+        }
+        if name == "" or said.len() < best.len() {
+          best = said
+          name = rule.name()
+        }
+      }
+      none -> {}
+    }
+  }
+  if name != "" {
+    return "\n    the nearest is {name}:\n      {best.join("\n      ")}"
+  }
+
+  match state.tape {
+    some(tape) -> return "\n    {tape.path} has {on_tape_text(state, got)}"
+    none -> {}
+  }
+  if state.rules.len() == 0 {
+    return ": there are no rules"
+  }
+  var names: List[String] = []
+  for rule in state.rules {
+    names.push(rule.name())
+  }
+  let more = names.len() > 10 ? ", and {names.len() - 10} more" : ""
+  "\n    there are rules for: {names.slice(0, names.len() > 10 ? 10 : names.len()).join(", ")}{more}"
+}
+
+private fn on_tape_text(state: State, got: Got) -> String {
+  var same = 0
+  for call in state.calls {
+    let other = call.got()
+    if other.method == got.method and other.host() == got.host() and other.path() == got.path() {
+      same += 1
+    }
+  }
+  if same == 0 {
+    return "nothing like it, among {state.calls.len()} calls"
+  }
+  "{same} like it, but played already, or with another query or body"
+}

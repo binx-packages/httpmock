@@ -1,0 +1,68 @@
+/*
+  reply: what a request gets.
+*/
+
+import http
+import rules.got.{Got}
+
+// How a real server can fail to answer: what `breaks` takes.
+enum Break {
+  Whole = "whole"
+
+  // Closes the connection without a word.
+  Dropped = "dropped"
+
+  // Never answers: for the time limits of your program.
+  NoAnswer = "no-answer"
+
+  // Closes in the middle of the headers, or of the body.
+  HalfHead = "half-head"
+  HalfBody = "half-body"
+
+  // Something that isn't HTTP.
+  NotHttp = "not-http"
+
+  // A body in chunks, one of them without its size.
+  BadChunks = "bad-chunks"
+
+  // A body that goes on until your program has enough.
+  Endless = "endless"
+}
+
+type Reply {
+  response: http.Response
+
+  // Makes the answer from the request, instead of `response`.
+  make: (fn(Got) -> http.Response)? = none
+
+  // Asks the real server instead.
+  real: Bool = false
+  wait_ms: Int = 0
+  breaks: Break = Whole
+
+  // So many bytes of the body every so many milliseconds. 0: all at once.
+  piece: Int = 0
+  every_ms: Int = 0
+
+  // Whether it needs nothing that only a real server can do.
+  fn is_whole(self) -> Bool {
+    self.breaks == Whole and self.piece == 0
+  }
+
+  // Whether `response` can go at once.
+  fn is_ready(self) -> Bool {
+    let made = match self.make {
+      some(_) -> true
+      none -> false
+    }
+    not made and not self.real and self.wait_ms == 0
+  }
+
+  // The response for this request.
+  fn to(self, got: Got) -> http.Response {
+    match self.make {
+      some(make) -> make(got)
+      none -> self.response
+    }
+  }
+}

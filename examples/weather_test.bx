@@ -1,0 +1,42 @@
+import http
+import httpmock
+import weather
+
+fn test_a_cold_city_is_warned() -> ! {
+  let api = httpmock.fake([
+    httpmock.get('api.example.com/cities/{name}').token("s3cret").answer(http.json(weather.City("Chibougamau", -31))),
+    httpmock.post("api.example.com/alerts").json_has(Said("Chibougamau")).answer(http.text("").status(201)).times(1),
+  ])
+  assert_eq(weather.warn("chibougamau"), true)
+  api.stop()
+}
+
+type Said {
+  city: String
+}
+
+fn test_a_mild_one_is_not() -> ! {
+  let api = httpmock.fake([httpmock.get("/cities/*").answer(http.json(weather.City("Montreal", -4)))])
+  assert_eq(weather.warn("montreal"), false)
+  api.assert_not_sent(httpmock.post("/alerts"))
+  api.stop()
+}
+
+fn test_it_tries_again_after_a_503() -> ! {
+  let api = httpmock.fake([
+    httpmock.get("/cities/*").answer(http.text("").status(503)).then(http.json(weather.City("Laval", -4))).times(2),
+  ])
+  assert_eq(weather.warn("laval"), false)
+  api.stop()
+}
+
+fn test_a_server_that_hangs_up_or_says_nothing() -> ! {
+  let server = httpmock.serve([httpmock.get("/up").breaks("dropped").then(http.text("")).times(2)])
+  assert_eq(weather.is_up(server.address), false)
+  assert_eq(weather.is_up(server.address), true)
+  server.stop()
+
+  let silent = httpmock.serve([httpmock.get("/up").breaks("no-answer")])
+  assert_eq(weather.is_up(silent.address), false)
+  silent.stop()
+}

@@ -1,0 +1,213 @@
+import http
+import httpmock
+
+let API = "https://api.example.com"
+
+fn got(method: String, address: String) -> httpmock.Got {
+  httpmock.Got(method, address)
+}
+
+fn sent(headers: List[http.Header], body: String) -> httpmock.Got {
+  httpmock.Got("POST", "{API}/orders?page=2&tag=", headers, body, body.to_bytes())
+}
+
+fn fits(rule: httpmock.Rule, got: httpmock.Got) -> Bool {
+  match rule.place(got) {
+    some(params) -> {
+      var own = got
+      own.params = params
+      rule.differences(own).len() == 0
+    }
+    none -> false
+  }
+}
+
+fn test_addresses() {
+  // The rule, an address, and whether it is for it.
+  let tries = [
+    ["*", "{API}/x", "yes"],
+    ["/orders", "{API}/orders", "yes"],
+    ["/orders", "http://other.example:8080/orders?page=1", "yes"],
+    ["/orders", "{API}/orders/1", "no"],
+    ["/", "https://api.example.com", "yes"],
+    ["api.example.com", "https://api.example.com", "yes"],
+    ["api.example.com", "https://api.example.com/x", "no"],
+    ["api.example.com/*", "{API}/a/b", "yes"],
+    ["API.example.com/a", "https://api.EXAMPLE.com/a", "yes"],
+    ["https://api.example.com/a", "http://api.example.com/a", "no"],
+    ["http://api.example.com/a", "http://api.example.com/a", "yes"],
+    ["*.example.com/a", "{API}/a", "yes"],
+    ["*.example.com/a", "https://example.org/a", "no"],
+    ["api.*", "{API}/any/thing", "yes"],
+    ["localhost:8080/a", "http://localhost:8080/a", "yes"],
+    ["localhost/a", "http://localhost:8080/a", "no"],
+    ["/cities/montréal", "{API}/cities/montr%C3%A9al", "yes"],
+    ["/cities/montr%C3%A9al", "{API}/cities/montréal", "yes"],
+    ["/orders/\{id}", "{API}/orders/1", "yes"],
+    ["/orders/\{id}", "{API}/orders/", "no"],
+    ["/orders/\{id}", "{API}/orders", "no"],
+    ["/orders/\{id}", "{API}/orders/1/lines", "no"],
+    ["/orders/\{id}", "{API}/other/1", "no"],
+    ["/orders/\{id}/*", "{API}/orders/1/lines/2", "yes"],
+    ["/orders/\{id}/lines/\{line}", "{API}/orders/1/lines/2", "yes"],
+    ["/orders?page=2", "{API}/orders?page=2&x=1", "yes"],
+    ["/orders?page=2", "{API}/orders?page=3", "no"],
+    ["/orders?page=2", "{API}/orders", "no"],
+  ]
+  for one in tries {
+    assert_eq("{one[0]} for {one[1]}: {fits(httpmock.get(one[0]), got("GET", one[1])) ? "yes" : "no"}", "{one[0]} for {one[1]}: {one[2]}")
+  }
+}
+
+fn test_parts_of_the_address() {
+  let rule = httpmock.get('/orders/{id}/lines/{line}')
+  let params = rule.place(got("GET", "{API}/orders/a%20b/lines/2")) ?? {}
+  assert_eq(params["id"], "a b")
+  assert_eq(params["line"], "2")
+}
+
+fn test_methods() {
+  let rules = [httpmock.get("/"), httpmock.head("/"), httpmock.post("/"), httpmock.put("/"), httpmock.patch("/"), httpmock.delete("/"), httpmock.on("purge", "/")]
+  let methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "PURGE"]
+  for i in 0..methods.len() {
+    for method in methods {
+      assert_eq("{method} {rules[i].name()} {fits(rules[i], got(method, API))}", "{method} {methods[i]} / {method == methods[i]}")
+    }
+    assert_eq(fits(httpmock.any("/"), got(methods[i], API)), true)
+  }
+  assert_eq(httpmock.any("/a").name(), "any /a")
+}
+
+fn differences(rule: httpmock.Rule, got: httpmock.Got) -> String {
+  rule.differences(got).join("; ")
+}
+
+fn test_conditions_and_what_they_say() {
+  let order = sent([http.Header("X-Shop", "laval"), http.Header("Authorization", "Bearer abc")], "\{\"id\":1,\"lines\":[\{\"item\":\"latte\",\"qty\":2}]}")
+  let base = httpmock.post("/orders")
+  let good = [
+    base.query("page", "2"),
+    base.query("tag", ""),
+    base.query_like("page", "*"),
+    base.has_query("tag"),
+    base.without_query("x"),
+    base.query("page", "2").has_query("tag").only_query(),
+    base.header("x-shop", "laval"),
+    base.header_like("X-Shop", "la*"),
+    base.has_header("X-Shop"),
+    base.without_header("X-Other"),
+    base.token("abc"),
+    base.body_like("*latte*"),
+    base.body(order.body),
+    base.body_bytes(order.data),
+    base.json_has(Item(1)),
+    base.test(fn(g: httpmock.Got) => g.host() == "api.example.com" and g.path() == "/orders"),
+  ]
+  for i in 0..good.len() {
+    assert_eq("{i} {differences(good[i], order)}", "{i} ")
+  }
+
+  let bad = [
+    base.query("page", "3"),
+    base.query("x", "3"),
+    base.query_like("page", "3*"),
+    base.has_query("x"),
+    base.without_query("page"),
+    base.query("page", "2").only_query(),
+    base.header("X-Shop", "gaspe"),
+    base.header_like("X-Shop", "g*"),
+    base.has_header("X-Other"),
+    base.without_header("X-Shop"),
+    base.basic_auth("marie", "poutine"),
+    base.body("x"),
+    base.body_like("*bagel*"),
+    base.body_bytes("x".to_bytes()),
+    base.body_bytes(order.body.replace("1", "2").to_bytes()),
+    base.json(Item(1)),
+    base.json_has(Item(2)),
+    base.test(fn(_g: httpmock.Got) => false),
+    base.form("id", "1"),
+  ]
+  let body = "\"\{\"id\":1,\"lines\":[\{\"item\":\"latte\",\"qty\":2}]}\""
+  let says = [
+    "query page: expected \"3\", got \"2\"",
+    "query x: expected \"3\", and it isn't there",
+    "query page: expected \"3*\", got \"2\"",
+    "query x: it isn't there",
+    "query page: expected none, got \"2\"",
+    "query tag: not expected",
+    "header X-Shop: expected \"gaspe\", got \"laval\"",
+    "header X-Shop: expected \"g*\", got \"laval\"",
+    "header X-Other: it isn't there",
+    "header X-Shop: expected none, got \"laval\"",
+    "header Authorization: expected \"Basic bWFyaWU6cG91dGluZQ==\", got \"Bearer abc\"",
+    "body: expected \"x\", got {body}",
+    "body: expected \"*bagel*\", got {body}",
+    "body: expected 1 bytes, got {order.body.len()}",
+    "body: expected {order.body.len()} bytes, got others",
+    "json lines: not expected",
+    "json id: expected 2, got 1",
+    "the rule's own test says no",
+    "form id: expected \"1\", and it isn't there",
+  ]
+  for i in 0..bad.len() {
+    assert_eq("{i} {differences(bad[i], order)}", "{i} {says[i]}")
+  }
+}
+
+type Item {
+  id: Int
+}
+
+type Deep {
+  a: List[Item]
+  b: String = "x"
+}
+
+type Free {
+  a: Item
+}
+
+fn test_json_says_where() {
+  let post = httpmock.post("/")
+  let tries = [
+    ["\{\"b\":\"x\",\"a\":[\{\"id\":1.0}]}", ""],
+    ["\{\"a\":[\{\"id\":2}],\"b\":\"x\"}", "json a[0].id: expected 1, got 2"],
+    ["\{\"a\":[],\"b\":\"x\"}", "json a: expected 1 items, got 0"],
+    ["\{\"a\":[\{}],\"b\":\"x\"}", "json a[0].id: expected 1, and it isn't there"],
+    ["\{\"a\":[\{\"id\":1,\"c\":2}],\"b\":\"x\"}", "json a[0].c: not expected"],
+    ["\{\"a\":\{\"id\":1},\"b\":\"x\"}", "json a: expected [\{\"id\":1}], got \{\"id\":1}"],
+    ["[1]", "json expected \{\"a\":[\{\"id\":1}],\"b\":\"x\"}, got [1]"],
+    ["not json", "body: expected JSON, got \"not json\""],
+  ]
+  for one in tries {
+    assert_eq("{one[0]} {differences(post.json(Deep([Item(1)])), sent([], one[0]))}", "{one[0]} {one[1]}")
+  }
+  assert_eq(differences(post.json_has(Free(Item(1))), sent([], "\{\"a\":\{\"id\":1,\"x\":2},\"b\":3}")), "")
+  assert_eq(differences(post.json([1, 2]), sent([], "[1]")), "json expected 2 items, got 1")
+}
+
+fn test_long_texts_are_cut() {
+  let said = differences(httpmock.post("/").body("é".repeat(500)), sent([], "aé".repeat(500)))
+  assert_eq(said, "body: expected \"{"é".repeat(100)}\"... (1000 bytes), got \"{"aé".repeat(66)}a\"... (1500 bytes)")
+  let deep = differences(httpmock.post("/").json(["x".repeat(300)]), sent([], "[1]"))
+  assert_eq(deep, "json [0]: expected string of 302 bytes, got 1")
+}
+
+fn test_forms() -> ! {
+  let m = httpmock.fake([httpmock.post("/login").form("user", "marie").form("city", "Trois-Rivières")])
+  let _ = http.with_form({"user": "marie", "city": "Trois-Rivières"}).send("POST", "{API}/login")
+  assert_eq(m.received()[0].form("user").text(), "marie")
+  m.stop()
+}
+
+fn test_got_reads_its_address() {
+  let g = got("GET", "https://api.example.com:8443?a=1&b=2")
+  assert_eq(g.host(), "api.example.com:8443")
+  assert_eq(g.path(), "/")
+  assert_eq(g.query_string(), "a=1&b=2")
+  assert_eq(got("GET", "/bare").rest(), "/bare")
+  assert_eq(got("GET", "/bare").query_string(), "")
+  assert_eq(g.header("X"), none)
+  assert_eq(g.param("id").int(), none)
+}

@@ -1,0 +1,22 @@
+/*
+  httpmock: pretends to be the servers that your program calls, for its tests.
+
+    let shop = httpmock.fake([
+      httpmock.get("api.example.com/orders/1").answer(http.json(order)).times(1),
+    ])
+    ... what the test does ...
+    shop.stop()
+
+  Where things are:
+    rules/      which requests, what they get, how often
+    running/    who answers: inside the program, or a real server
+    tapes/      recordings of real answers, without their secrets
+*/
+
+export rules.got.{Got}
+export rules.reply.{Break}
+export rules.rule.{Rule, any, delete, get, head, on, patch, post, put}
+export running.mock.{Mock, fake, record, record_with, serve, serve_with}
+export running.server.{Serving}
+export tapes.tape.{Mode, Tape}
+export tapes.taped.{Taped, read_tape}

@@ -1,0 +1,116 @@
+/*
+  address: which requests "https://api.example.com/cities/{id}" is for.
+
+    /cities/montreal                 that path, at any host
+    api.example.com/cities/*         a * is any text
+    https://api.example.com/{id}     {id} is one part of the path, for got.param("id")
+    api.example.com/cities?lang=fr   and with this in the query
+    *                                everything
+*/
+
+import http
+import rules.got.{Got}
+import url
+
+type Address {
+  text: String
+
+  // "" for any of these.
+  scheme: String = ""
+  host: String = ""
+  path: String = ""
+
+  // The parts of a path with a {name} in it.
+  parts: List[String] = []
+
+  // What the {names} are for this request, or none when it's for another address.
+  fn params(self, got: Got) -> Map[String, String]? {
+    if self.scheme != "" and not got.address.lower().starts_with(self.scheme) {
+      return none
+    }
+    if self.host != "" and not http.matches(self.host, got.host().lower()) {
+      return none
+    }
+    var out: Map[String, String] = {}
+    if self.path == "" {
+      return out
+    }
+    if self.parts.len() == 0 {
+      if http.matches(self.path, url.decode(got.path())) {
+        return out
+      }
+      return none
+    }
+
+    let came = got.path().split("/")
+    let open = self.parts[self.parts.len() - 1] == "*"
+    if came.len() < self.parts.len() or (came.len() > self.parts.len() and not open) {
+      return none
+    }
+    for i in 0..self.parts.len() {
+      let want = self.parts[i]
+      let part = url.decode(came[i])
+      if want.starts_with("\{") {
+        if part == "" {
+          return none
+        }
+        out[want.slice(1, want.len() - 1)] = part
+      } else if want != part and want != "*" {
+        return none
+      }
+    }
+    out
+  }
+}
+
+// Reads one, without its query. A mistake in it stops the test, saying which.
+fn read(text: String) -> Address {
+  if text == "*" {
+    return Address(text)
+  }
+  if text == "" {
+    panic("httpmock: a rule needs an address, such as \"/orders\", or \"*\" for all")
+  }
+
+  var scheme = ""
+  var rest = text
+  match text.find("://") {
+    some(at) -> {
+      scheme = text.slice(0, at + 3).lower()
+      rest = text.slice(at + 3, text.len())
+    }
+    none -> {}
+  }
+  if scheme != "" and scheme != "http://" and scheme != "https://" {
+    panic("httpmock: {text} isn't an http address")
+  }
+
+  let slash = rest.find("/") ?? rest.len()
+  let host = rest.slice(0, slash).lower()
+  if host == "" and scheme != "" {
+    panic("httpmock: {text} has no host")
+  }
+  // "*" and "api.example.*" go on into the path, as in http.fake.
+  if slash == rest.len() {
+    return Address(text, scheme, host, host.ends_with("*") ? "" : "/")
+  }
+  let path = rest.slice(slash, rest.len())
+  if not path.contains("\{") {
+    return Address(text, scheme, host, url.decode(path))
+  }
+
+  var parts: List[String] = []
+  let given = path.split("/")
+  for i in 0..given.len() {
+    let part = given[i]
+    let named = part.starts_with("\{") and part.ends_with("}") and part.len() > 2
+    if not named and part.contains("\{") {
+      panic("httpmock: \{name} takes a whole part of the path, between two /: {text}")
+    }
+    if part.contains("*") and (part != "*" or i < given.len() - 1) {
+      panic("httpmock: with a \{name}, a * can only be the last part: {text}")
+    }
+    parts.push(named ? part : url.decode(part))
+  }
+  Address(text, scheme, host, path, parts)
+}

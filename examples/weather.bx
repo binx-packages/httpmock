@@ -1,0 +1,39 @@
+/*
+  weather.bx: a program that asks a server on the internet. weather_test.bx
+  tests it without the internet.
+
+    cd examples
+    binx test weather_test.bx
+*/
+
+import http
+import json
+
+type City {
+  name: String
+  degrees: Int
+}
+
+type Alert {
+  city: String
+  message: String
+}
+
+// Warns a city when it's cold there. Gives whether it did.
+fn warn(name: String) -> Bool! {
+  let api = http.base_url("https://api.example.com").with_token("s3cret").timeout(2_000).retry(1, 100)
+  let city: City = json.decode(api.get("/cities/{name}").or_fail().body)
+  if city.degrees > -25 {
+    return false
+  }
+  let _ = api.post("/alerts", Alert(city.name, "Stay inside: {city.degrees} degrees")).or_fail()
+  true
+}
+
+// The same from an address that a test can change.
+fn is_up(address: String) -> Bool {
+  match http.timeout(200).get("{address}/up") {
+    ok(res) -> res.successful()
+    err(_) -> false
+  }
+}

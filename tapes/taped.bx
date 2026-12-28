@@ -1,0 +1,80 @@
+/*
+  taped: the file with recorded calls. It's JSON, to be read and changed by hand.
+*/
+
+import base64
+import fs
+import http
+import json
+import jsonvalue
+import rules.got.{Got}
+
+// One request and its answer.
+type Taped {
+  method: String
+  address: String
+  headers: List[http.Header] = []
+  body: String = ""
+  code: Int = 200
+  content_type: String = ""
+  answer_headers: List[http.Header] = []
+  answer: String = ""
+
+  // The answer in base64 instead, when it isn't text.
+  answer_base64: String = ""
+
+  // How long the real server took.
+  ms: Int = 0
+
+  // The request, as a rule sees it.
+  fn got(self) -> Got {
+    Got(self.method, self.address, self.headers, self.body, self.body.to_bytes())
+  }
+
+  fn response(self) -> http.Response {
+    var res = http.text(self.answer)
+    if self.answer_base64 != "" {
+      res = http.bytes(base64.decode(self.answer_base64) ?? "".to_bytes(), "")
+    }
+    res.code = self.code
+    res.content_type = self.content_type
+    res.headers = self.answer_headers
+    res
+  }
+}
+
+type TapeFile {
+  about: String = "Recorded by httpmock. Secrets are removed, but look before you commit it."
+  calls: List[Taped] = []
+}
+
+// What was asked, and what came back.
+fn taped(got: Got, res: http.Response, ms: Int) -> Taped {
+  let bytes = res.body.to_bytes()
+  var out = Taped(got.method, got.address, got.headers, got.body, res.code, res.content_type, res.headers, ms: ms)
+  match bytes.to_string() {
+    some(text) -> {
+      out.answer = text
+    }
+    none -> {
+      out.answer_base64 = base64.encode(bytes)
+    }
+  }
+  out
+}
+
+fn read_tape(path: String) -> List[Taped]! {
+  let text = fs.read(path)
+  let file: TapeFile = json.decode(text) catch e {
+    return Invalid("httpmock: {path} isn't a tape: {e.message}")
+  }
+  file.calls
+}
+
+fn write_tape(path: String, calls: List[Taped]) -> ! {
+  let parts = path.split("/")
+  if parts.len() > 1 {
+    fs.make_dir(path.slice(0, path.len() - parts[parts.len() - 1].len() - 1))
+  }
+  fs.write(path, jsonvalue.from(TapeFile(calls: calls)).pretty() + "\n")
+}

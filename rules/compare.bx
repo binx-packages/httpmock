@@ -1,0 +1,83 @@
+/*
+  compare: what isn't as expected, in words.
+*/
+
+import jsonvalue
+
+// How much of a text a message shows.
+let SHOWN = 200
+
+// A text in quotes, cut when it's long.
+fn quoted(text: String) -> String {
+  if text.len() <= SHOWN {
+    return "\"{text}\""
+  }
+  // Not in the middle of a character.
+  var end = SHOWN
+  while text.byte(end) >= 128 and text.byte(end) < 192 {
+    end -= 1
+  }
+  "\"{text.slice(0, end)}\"... ({text.len()} bytes)"
+}
+
+private fn shown(value: jsonvalue.Value) -> String {
+  let text = value.encode()
+  text.len() <= SHOWN ? text : "{value.kind()} of {text.len()} bytes"
+}
+
+/*
+  Where two JSON values differ first, as "items[0].qty: expected 2, got 3", or
+  "". With `part`, objects may have more fields than expected.
+*/
+fn json_difference(want: jsonvalue.Value, got: jsonvalue.Value, part: Bool, at: String) -> String {
+  let here = at == "" ? "" : "{at}: "
+  match want {
+    Obj(fields) -> {
+      match got {
+        Obj(others) -> {
+          for i in 0..fields.len() {
+            let name = fields.name(i)
+            let place = at == "" ? name : "{at}.{name}"
+            match others.get(name) {
+              some(other) -> {
+                let said = json_difference(fields.value(i), other, part, place)
+                if said != "" {
+                  return said
+                }
+              }
+              none -> return "{place}: expected {shown(fields.value(i))}, and it isn't there"
+            }
+          }
+          if not part {
+            for i in 0..others.len() {
+              if fields.find(others.name(i)) < 0 {
+                return "{at == "" ? "" : "{at}."}{others.name(i)}: not expected"
+              }
+            }
+          }
+          return ""
+        }
+        _ -> {}
+      }
+    }
+    Arr(items) -> {
+      match got {
+        Arr(others) -> {
+          let least = items.len() < others.len() ? items.len() : others.len()
+          for i in 0..least {
+            let said = json_difference(items[i], others[i], part, "{at}[{i}]")
+            if said != "" {
+              return said
+            }
+          }
+          return items.len() == others.len() ? "" : "{here}expected {items.len()} items, got {others.len()}"
+        }
+        _ -> {}
+      }
+    }
+    _ -> if want.equals(got) {
+      return ""
+    }
+  }
+  "{here}expected {shown(want)}, got {shown(got)}"
+}

@@ -1,0 +1,12 @@
+{
+  "name": "httpmock_examples",
+  "dependencies": {
+    "httpmock": ".."
+  },
+  "permissions": {
+    "httpmock": [
+      "files",
+      "network"
+    ]
+  }
+}
