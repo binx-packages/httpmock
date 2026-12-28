@@ -237,7 +237,8 @@ private fn in_pieces(wire: Wire, all: Bytes, head: Int, reply: Reply) -> Bool {
 // Until the program under test gives up and closes.
 private fn wait_for_end(wire: Wire) {
   while true {
-    match wire.read(IDLE) ?? none {
+    let read = wire.read(IDLE) catch _ { none }
+    match read {
       some(_) -> {}
       none -> return
     }
