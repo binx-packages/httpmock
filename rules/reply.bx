@@ -44,18 +44,23 @@ type Reply {
   piece: Int = 0
   every_ms: Int = 0
 
-  // Whether it needs nothing that only a real server can do.
+  // Whether it needs nothing that only a real server can do. A server that
+  // can't be reached needs no connection.
   fn is_whole(self) -> Bool {
-    self.breaks == Whole and self.piece == 0
+    (self.breaks == Whole or self.breaks == Dropped) and self.piece == 0
   }
 
-  // Whether `response` can go at once.
-  fn is_ready(self) -> Bool {
-    let made = match self.make {
+  // Whether the server is as good as not there.
+  fn is_down(self) -> Bool {
+    self.breaks == Dropped
+  }
+
+  // Whether a function makes it.
+  fn is_made(self) -> Bool {
+    match self.make {
       some(_) -> true
       none -> false
     }
-    not made and not self.real and self.wait_ms == 0
   }
 
   // The response for this request.

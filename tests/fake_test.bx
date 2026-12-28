@@ -90,7 +90,7 @@ fn test_a_request_that_no_rule_takes() -> ! {
   let m = httpmock.fake([httpmock.get("/a")])
   match http.get("{API}/b") {
     ok(_) -> panic("answered")
-    err(e) -> assert_eq(e.message, "http.fake has no response for GET https://api.example.com/b")
+    err(e) -> assert_eq(e.message, "httpmock has no answer for GET https://api.example.com/b")
   }
   assert_eq(m.problems(), ["GET https://api.example.com/b came, and no rule takes it\n    there are rules for: GET /a"])
   m.forget()
@@ -217,10 +217,30 @@ fn test_stop_checks_too() {
 }
 
 fn test_answers_that_need_a_connection() {
-  let said = "httpmock: GET /a: an answer that breaks or comes slowly needs a real connection: use httpmock.serve"
-  assert_eq(message_of(fn() => started([httpmock.get("/a").breaks("dropped")])), said)
+  let said = "httpmock: GET /a: an answer that breaks halfway or comes slowly needs a real connection: use httpmock.serve"
+  assert_eq(message_of(fn() => started([httpmock.get("/a").breaks("half-body")])), said)
   assert_eq(message_of(fn() => started([httpmock.get("/a").answer(http.text("x")).slowly(1, 1)])), said)
   assert_eq(message_of(fn() => added(httpmock.get("/a").breaks("endless"))), said)
+}
+
+// No connection is needed to have none.
+fn test_a_server_that_cant_be_reached() -> ! {
+  let m = httpmock.fake([httpmock.get("/a").breaks("dropped").then(http.text("at last"))])
+  match http.get("{API}/a") {
+    ok(_) -> panic("answered")
+    err(Unavailable) -> {}
+    err(e) -> panic("another failure: {e.message}")
+  }
+  assert_eq(http.get("{API}/a").body, "at last")
+  m.stop()
+}
+
+// A request has its Content-Type, and a body that isn't text its bytes.
+fn test_what_a_rule_sees_of_the_body() -> ! {
+  let photo = Bytes.from_list([255, 216, 255]) ?? "".to_bytes()
+  let m = httpmock.fake([httpmock.put("/photo").header("Content-Type", "image/jpeg").body_bytes(photo)])
+  let _ = http.request().with_bytes(photo, "image/jpeg").send("PUT", "{API}/photo")
+  m.stop()
 }
 
 fn started(rules: List[httpmock.Rule]) {

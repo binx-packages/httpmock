@@ -18,7 +18,7 @@ type Mock {
   // The address of a real server, "http://127.0.0.1:49152", or "" for one
   // inside the program.
   address: String = ""
-  private name: String = ""
+  private faking: Bool = false
   private before: String = ""
   private running: Running? = none
 
@@ -141,8 +141,8 @@ type Mock {
   }
 
   private fn end(self) -> State {
-    if self.name != "" {
-      inside.give_back(self.name, self.before)
+    if self.faking {
+      inside.give_back(self.before)
     }
     match self.running {
       some(running) -> running.stop()
@@ -158,7 +158,7 @@ type Mock {
 
 private fn fits(rule: Rule, real_server: Bool) {
   if rule.needs_server() and not real_server {
-    panic("httpmock: {rule.name()}: an answer that breaks or comes slowly needs a real connection: use httpmock.serve")
+    panic("httpmock: {rule.name()}: an answer that breaks halfway or comes slowly needs a real connection: use httpmock.serve")
   }
   if rule.asks_real() and real_server {
     panic("httpmock: {rule.name()}: `real` is for httpmock.fake, where a request has the address of a real server")
@@ -177,7 +177,8 @@ private fn in_place(state: State) -> Mock {
   }
   let before = process.get(inside.PLACE) ?? ""
   let inbox = open(state)
-  Mock(inbox, name: inside.take_over(inbox), before: before)
+  inside.take_over(inbox)
+  Mock(inbox, faking: true, before: before)
 }
 
 // Answers the requests of this program, and of the processes it starts from

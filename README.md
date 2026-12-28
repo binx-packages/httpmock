@@ -109,7 +109,8 @@ Any `http.Response`: `http.json(value)`, `http.text("down").status(503)`, `http.
 | `answer_with(fn(got) => ...)` | Made from the request |
 | `after(ms)` | The answer comes so much later |
 | `real()` | Asks the real server. For a few addresses, before `httpmock.any("*")` |
-| `breaks(how)`, `slowly(bytes, every_ms)` | Only with [a real server](#a-real-server) |
+| `breaks("dropped")` | None: your program gets `Unavailable`, as from a server that can't be reached |
+| `breaks` in [other ways](#a-real-server), `slowly(bytes, every_ms)` | Only with a real server |
 
 ```binx
 httpmock.get("/cities/laval").answer(http.text("").status(503)).then(http.json(city))

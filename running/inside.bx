@@ -1,15 +1,12 @@
 /*
-  inside: answers the requests of this program before they leave it.
+  inside: answers the requests of this program before they leave it, for any
+  address, https too, through `http.fake_with`.
 
-  `http.fake` hands every request of the process, and of those it starts later,
-  to another process over a named channel, whose name it notes under
-  "http.fake". This does the same with a process of its own, which asks the book
-  instead of a fixed list. So it works for any address, https too, and nothing
-  goes over the network.
+  The answer is made in the process that asks, so one that takes its time holds
+  nobody else up. What is asked from there goes to real servers.
 */
 
 import http
-import jsonvalue
 import process
 import rules.got.{Got}
 import rules.reply.{Reply}
@@ -17,107 +14,90 @@ import running.book.{Note, Plan}
 import tapes.taped.{taped}
 import time
 
-// Where http looks for who answers.
+// Where http notes who answers.
 let PLACE = "http.fake"
 
-// From now on the book answers this process. Gives the name to end it with.
-fn take_over(inbox: Channel[Note]) -> String {
-  let name = "httpmock.{time.now().ns}"
-  let asks: Channel[http.FakeAsk] = channel_named(name)
-  let _ = spawn answer_all(asks, inbox)
-  process.put(PLACE, name)
-  name
+// From now on the book answers this process, and those it starts later.
+fn take_over(inbox: Channel[Note]) {
+  http.fake_with(fn(sent: http.Sent) => answer(sent, inbox))
 }
 
-// As it was before: `before` is the name that was there, or "".
-fn give_back(name: String, before: String) {
-  let asks: Channel[http.FakeAsk] = channel_named(name)
-  asks.close()
-  if before == "" {
-    process.remove(PLACE)
-  } else {
+// As it was before: `before` is what was noted there, or "".
+fn give_back(before: String) {
+  http.stop_faking()
+  if before != "" {
     process.put(PLACE, before)
   }
 }
 
-private fn answer_all(asks: Channel[http.FakeAsk], inbox: Channel[Note]) {
-  // What this process asks goes to real servers.
-  process.remove(PLACE)
-  var sent: List[http.Sent] = []
-  for ask in asks {
-    match ask.request {
-      some(request) -> {
-        sent.push(request)
-        match ask.answer_to {
-          some(to) -> answer(request, inbox, to)
-          none -> {}
-        }
-      }
-      none -> ask.list_to.send(sent)
-    }
-  }
-}
-
-private fn answer(request: http.Sent, inbox: Channel[Note], to: Channel[http.FakeAnswer]) {
+private fn answer(sent: http.Sent, inbox: Channel[Note]) -> http.Response! {
   let back: Channel[Plan] = channel()
-  let got = got_of(request)
+  let got = got_of(sent)
   inbox.send(book.Ask(got, back))
   let plan = back.receive() ?? Plan(got)
   match plan.reply {
-    some(reply) -> {
-      if reply.is_ready() {
-        to.send(http.FakeAnswer(reply.response))
-      } else {
-        // In a process of its own: others don't wait for it, nor stop with it.
-        let work = spawn give(reply, plan.got, inbox, to)
-        let _ = spawn guard(work, got, inbox, to)
-      }
-    }
+    some(reply) -> given(reply, plan.got, inbox)
     none -> {
       if plan.hear {
-        let _ = spawn record(got, inbox, to)
-      } else {
-        to.send(http.FakeAnswer(none))
+        return recorded(got, inbox)
       }
+      return nobody(got)
     }
   }
 }
 
-private fn give(reply: Reply, got: Got, inbox: Channel[Note], to: Channel[http.FakeAnswer]) {
+private fn nobody(got: Got) -> http.Response! {
+  return NotFound("httpmock has no answer for {got.line()}")
+}
+
+private fn given(reply: Reply, got: Got, inbox: Channel[Note]) -> http.Response! {
   if reply.wait_ms > 0 {
     time.sleep(reply.wait_ms)
   }
-  to.send(http.FakeAnswer(reply.real ? heard(got, inbox) : reply.to(got)))
-}
+  if reply.is_down() {
+    return Unavailable("{got.host()} closed the connection without answering")
+  }
+  if reply.real {
+    return heard(got, inbox)
+  }
+  if not reply.is_made() {
+    return reply.response
+  }
 
-private fn guard(work: Process, got: Got, inbox: Channel[Note], to: Channel[http.FakeAnswer]) {
+  // The rule's function runs in a process of its own: when it stops, the test
+  // hears why, and the program only that there is no answer.
+  let out: Channel[http.Response] = channel()
+  let work = spawn make(reply, got, out)
   match process.wait(work) {
     Crashed(why) -> {
       inbox.send(book.Complain("{got.line()}: the rule's function stopped: {why}"))
-      to.send(http.FakeAnswer(none))
+      out.close()
     }
     _ -> {}
   }
-}
-
-private fn record(got: Got, inbox: Channel[Note], to: Channel[http.FakeAnswer]) {
-  let start = time.now_ms()
-  let answer = heard(got, inbox)
-  match answer {
-    some(res) -> inbox.send(book.Heard(taped(got, res, time.now_ms() - start)))
-    none -> {}
+  match out.receive() {
+    some(res) -> res
+    none -> nobody(got)
   }
-  to.send(http.FakeAnswer(answer))
 }
 
-// The real server's answer, or none and a complaint.
-private fn heard(got: Got, inbox: Channel[Note]) -> http.Response? {
-  match really(got) {
-    ok(res) -> res
-    err(e) -> {
-      inbox.send(book.Complain("{got.line()}: the real server didn't answer: {e.message}"))
-      none
-    }
+private fn make(reply: Reply, got: Got, out: Channel[http.Response]) {
+  out.send(reply.to(got))
+}
+
+private fn recorded(got: Got, inbox: Channel[Note]) -> http.Response! {
+  let start = time.now_ms()
+  let res = heard(got, inbox)
+  inbox.send(book.Heard(taped(got, res, time.now_ms() - start)))
+  res
+}
+
+// The real server's answer. When there is none, that's a problem of the test,
+// and the program gets the failure as it is.
+private fn heard(got: Got, inbox: Channel[Note]) -> http.Response! {
+  really(got) catch e {
+    inbox.send(book.Complain("{got.line()}: the real server didn't answer: {e.message}"))
+    return e
   }
 }
 
@@ -129,21 +109,9 @@ private fn really(got: Got) -> http.Response! {
   // http follows a redirect itself, and comes back here for the next address.
   var call = http.without_redirecting().with_headers(headers)
   if got.data.len() > 0 {
-    call = call.with_bytes(got.data, body_type(got))
+    call = call.with_bytes(got.data, got.header("Content-Type") ?? "")
   }
   call.send(got.method, got.address)
-}
-
-// http.Sent doesn't say what the body is, so it's what it looks like.
-private fn body_type(got: Got) -> String {
-  match got.header("Content-Type") {
-    some(kind) -> return kind
-    none -> {}
-  }
-  match jsonvalue.parse(got.body) {
-    ok(_) -> "application/json"
-    err(_) -> got.body.contains("=") and not got.body.contains(" ") ? "application/x-www-form-urlencoded" : "text/plain; charset=utf-8"
-  }
 }
 
 fn got_of(request: http.Sent) -> Got {
@@ -151,5 +119,5 @@ fn got_of(request: http.Sent) -> Got {
   for name in request.headers.keys() {
     headers.push(http.Header(name, request.headers[name] ?? ""))
   }
-  Got(request.method, request.url, headers, request.body, request.body.to_bytes())
+  Got(request.method, request.url, headers, request.body, request.data)
 }

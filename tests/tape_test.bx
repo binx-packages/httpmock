@@ -162,8 +162,8 @@ fn test_another_body_is_another_request() -> ! {
   for _round in 0..2 {
     let m = httpmock.record(path)
     assert_eq(http.post("{real.address}/echo", [2]).body, "application/json [2]")
-    assert_eq(http.with_body("a=1", "x").send("POST", "{real.address}/echo").body, "application/x-www-form-urlencoded a=1")
-    assert_eq(http.with_body("a b", "x").send("POST", "{real.address}/echo").body, "text/plain; charset=utf-8 a b")
+    assert_eq(http.with_body("a=1", "x").send("POST", "{real.address}/echo").body, "x a=1")
+    assert_eq(http.with_body("a b", "x").send("POST", "{real.address}/echo").body, "x a b")
     let own = http.with_headers({"Content-Type": "text/csv"}).with_body("a,b", "x").send("POST", "{real.address}/echo")
     assert_eq(own.body.ends_with("a,b"), true)
     m.stop()
