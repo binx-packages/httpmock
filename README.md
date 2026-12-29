@@ -1,6 +1,6 @@
 # httpmock
 
-Pretends to be the servers that your program calls, for its tests, for [BinX](https://binx-lang.org). In Laravel this is `Http::fake()`, with `Http::assertSent` and `preventStrayRequests`.
+Pretends to be the servers that your program calls, for its tests, for [BinX](https://binx-lang.org). You say what each server answers, and check afterwards what was asked.
 
 ```binx
 import http
