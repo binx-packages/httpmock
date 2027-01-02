@@ -88,6 +88,8 @@ fn test_a_function_that_stops_gives_a_500() -> ! {
   let m = httpmock.serve([httpmock.get("/a").answer_with(fn(got: httpmock.Got) => http.text("{1 / (got.query("n").int() ?? 0)}"))])
   assert_eq(http.get("{m.address}/a").code, 500)
   assert_eq(m.problems()[0].contains("the rule's function stopped"), true)
+  // And the connection closes: `say` reads until it does.
+  assert_eq(say(m, ["GET /a HTTP/1.1\r\nHost: a\r\n\r\n"]).starts_with("HTTP/1.1 500 "), true)
   m.cancel()
 }
 
